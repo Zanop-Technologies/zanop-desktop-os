@@ -11,6 +11,7 @@
 // and this needs no new object file.
 #include "../../compositor/src/surface.hpp"
 #include "../../input/src/input.hpp"
+#include "fx.hpp"
 
 namespace desktop_shell {
 namespace pointer {
@@ -59,7 +60,12 @@ inline void overlay() {
 
 // Registered with surface::set_present_hook().
 inline void on_present() {
-    if (!compositing) overlay();
+    if (compositing || fx::busy) return;
+    if (enabled) {                       // hover/press highlight under the pointer
+        fx::px = cursor_x; fx::py = cursor_y; fx::pdown = left_down;
+        fx::on_flip();
+    }
+    overlay();
 }
 
 // Moves the pointer on the display after cursor_x/cursor_y changed: the old
@@ -103,7 +109,15 @@ inline bool service(int& click_x, int& click_y) {
             click_y = cursor_y;
         }
     }
-    if (moved) refresh();
+    fx::px = cursor_x; fx::py = cursor_y; fx::pdown = left_down;
+    if (moved) {
+        fx::on_move();                   // fade the hover highlight in/out
+        refresh();
+    }
+    if (clicked && fx::cur >= 0) {       // show the press before the screen reacts
+        fx::flash_pressed();
+        overlay();
+    }
     return clicked;
 }
 
