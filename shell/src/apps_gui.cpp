@@ -7,6 +7,8 @@
 #include "../../compositor/src/surface.hpp"
 #include "../../input/src/input.hpp"
 #include "../../../zanop-kernel/src/fs/fs.hpp"
+#include "../../../zanop-kernel/src/drivers/e1000.hpp"
+#include "../../../zanop-kernel/src/net/arp.hpp"
 
 namespace desktop_shell {
 namespace {
@@ -677,9 +679,10 @@ bool close_clicked(const AppFrame& frame, const UiEvent& e) {
 }
 
 // -- WI-FI ----------------------------------------------------------------
-// Reached from Settings (key 3). The manager and its (currently simulated)
-// adapter live in wifi.hpp; this is the screen plus saving the credential
-// list to /system/WIFI.CFG.
+// Reached from Settings (key 3) and SYSTEM > WI-FI. The manager lives in
+// wifi.hpp; this is the screen plus saving the credential list to
+// /system/WIFI.CFG. There is no Wi-Fi driver yet, so at boot the manager has
+// no adapter; the screen then shows the real wired (Ethernet) connection.
 constexpr const char* WIFI_CONFIG_PATH = "/system/WIFI.CFG";
 
 void wifi_save() {
@@ -697,6 +700,41 @@ void wifi_load() {
     }
 }
 
+std::size_t wifi_put_number(char* out, std::size_t pos, int value);
+std::size_t wifi_put_mac(char* out, std::size_t pos, const std::uint8_t* mac);
+
+// "a.b.c.d" for an IPv4 address held as a host-order uint32 (10.0.2.15 = 0x0A00020F).
+std::size_t wifi_put_ip(char* out, std::size_t pos, std::uint32_t ip) {
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        pos = wifi_put_number(out, pos, static_cast<int>((ip >> shift) & 0xFF));
+        if (shift) out[pos++] = '.';
+    }
+    return pos;
+}
+
+// The wired connection: this is the only real network Zanop has today.
+void wifi_draw_ethernet(const AppFrame& frame, std::size_t y) {
+    surface::fill_pixel_rect(frame.x + 28, y, frame.width - 56, 84, {222, 232, 233});
+    surface::draw_text(frame.x + 44, y + 12, "ETHERNET (E1000)", INK, 1);
+    char line[64];
+    std::size_t p = 0;
+    if (Drivers::E1000::is_present()) {
+        const char lead[] = "CONNECTED   IP ";
+        for (std::size_t i = 0; lead[i]; ++i) line[p++] = lead[i];
+        p = wifi_put_ip(line, p, Net::local_ip());
+        line[p] = '\0';
+        surface::draw_text(frame.x + 44, y + 34, line, TEAL, 1);
+        p = 0;
+        const char mac[] = "MAC ";
+        for (std::size_t i = 0; mac[i]; ++i) line[p++] = mac[i];
+        p = wifi_put_mac(line, p, Drivers::E1000::stats().mac);
+        line[p] = '\0';
+        surface::draw_text(frame.x + 44, y + 56, line, MUTED, 1);
+    } else {
+        surface::draw_text(frame.x + 44, y + 34, "NO ETHERNET ADAPTER FOUND", CORAL, 1);
+    }
+}
+
 void wifi_draw_bars(std::size_t x, std::size_t y, int signal) {
     const int thresholds[4] = {15, 35, 55, 75};
     for (int bar = 0; bar < 4; ++bar) {
@@ -704,6 +742,17 @@ void wifi_draw_bars(std::size_t x, std::size_t y, int signal) {
         surface::fill_pixel_rect(x + static_cast<std::size_t>(bar) * 7, y + 16 - h, 5, h,
                                  signal >= thresholds[bar] ? TEAL : Color{190, 204, 210});
     }
+}
+
+// "aa:bb:cc:dd:ee:ff" for a MAC address.
+std::size_t wifi_put_mac(char* out, std::size_t pos, const std::uint8_t* mac) {
+    const char* hex = "0123456789ABCDEF";
+    for (int i = 0; i < 6; ++i) {
+        out[pos++] = hex[mac[i] >> 4];
+        out[pos++] = hex[mac[i] & 15];
+        if (i < 5) out[pos++] = ':';
+    }
+    return pos;
 }
 
 std::size_t wifi_put_number(char* out, std::size_t pos, int value) {
@@ -819,6 +868,9 @@ void draw_wifi() {
             if (!manager.adapter_present()) {
                 surface::draw_text(frame.x + 32, frame.y + 160, wifi::error_text(wifi::Error::NoAdapter),
                                    CORAL, 1);
+                surface::draw_text(frame.x + 32, frame.y + 180,
+                                   "WI-FI NEEDS A DRIVER, WHICH ZANOP DOES NOT HAVE YET.", MUTED, 1);
+                wifi_draw_ethernet(frame, frame.y + 212);
             } else if (manager.network_count() == 0) {
                 surface::draw_text(frame.x + 32, frame.y + 160, "NO NETWORKS FOUND - PRESS R", MUTED, 1);
             }
@@ -847,10 +899,7 @@ void draw_wifi() {
             draw_button(frame.x + 32, frame.y + 372, 130, "R  REFRESH");
             draw_button(frame.x + 174, frame.y + 372, 150, "D  DISCONNECT");
             draw_button(frame.x + 336, frame.y + 372, 120, "F  FORGET");
-            if (manager.backend() && manager.backend()->simulated)
-                surface::draw_text(frame.x + frame.width - 190, frame.y + frame.height - 25,
-                                   "SIMULATED ADAPTER", CORAL, 1);
-            if (!FS::is_mounted())
+            if (manager.adapter_present() && !FS::is_mounted())
                 surface::draw_text(frame.x + 100, frame.y + frame.height - 25,
                                    "NO DISK - NOT SAVED", CORAL, 1);
         }
@@ -1155,7 +1204,9 @@ namespace desktop_shell {
 // Called once at shell startup: bring up the Wi-Fi manager, load the saved
 // networks and rejoin the strongest one that is in range.
 void wifi_startup() {
-    wifi::manager().init(&wifi::simulated_backend());
+    // No Wi-Fi driver exists yet, so there is no adapter. A driver registers
+    // itself here with init(&its_backend); see docs/wifi.md.
+    wifi::manager().init(nullptr);
     wifi_load();
     wifi::manager().refresh();
 }
