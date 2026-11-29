@@ -17,14 +17,20 @@ connection (`WIFI <network> <signal>` or `WIFI NOT CONNECTED`).
 | Feedback for failures                | No adapter, not in range, wrong password, password length, weak signal |
 | Refresh                              | `R` |
 
-## Important: the adapter is simulated
+## Important: there is no Wi-Fi adapter yet
 
 Zanop has no 802.11 driver (there is no Wi-Fi hardware support, and QEMU has
-no Wi-Fi device). The manager therefore talks to a `wifi::Backend`, and the
-only backend included is `wifi::simulated_backend()`, which the screen labels
-`SIMULATED ADAPTER`. It offers five fake networks whose signal drifts on every
-scan (`PopUpHotspot` appears on every other scan, `Neighbor24` is usually too
-weak to join):
+no Wi-Fi device). At boot the manager therefore has **no adapter**: the Wi-Fi
+screen says `NO WI-FI ADAPTER FOUND` and lists no networks, instead of showing
+fake ones. Below that it shows the real wired connection: `ETHERNET (E1000)`,
+its MAC address and the stack's current IP address (the DHCP lease once the
+kernel's DHCP client has run).
+
+The manager talks to a `wifi::Backend`. `wifi::simulated_backend()` is kept for
+the unit tests only (`tests/wifi/test_wifi.cpp`) and is not reachable from the
+UI. It offers five fake networks whose signal drifts on every scan
+(`PopUpHotspot` appears on every other scan, `Neighbor24` is usually too weak
+to join):
 
 | SSID | Security | Passphrase |
 |------|----------|------------|
@@ -36,7 +42,8 @@ weak to join):
 
 A real driver plugs in by filling in a `wifi::Backend` (`present`, `scan`,
 `connect`, `disconnect`) and passing it to `wifi::manager().init()` in
-`wifi_startup()` (`shell/src/apps_gui.cpp`). Nothing else changes.
+`wifi_startup()` (`shell/src/apps_gui.cpp`), which currently calls
+`init(nullptr)`. Nothing else changes.
 
 ## Saved networks
 
