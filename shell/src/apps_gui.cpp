@@ -6,6 +6,7 @@
 #include "fx.hpp"
 #include "scrollbar.hpp"
 #include "wifi.hpp"
+#include "notes_files.hpp"
 #include "../../compositor/src/surface.hpp"
 #include "../../input/src/input.hpp"
 #include "../../login/src/login_screen.hpp"
@@ -369,19 +370,137 @@ void draw_calculator() {
     }
 }
 
-void draw_notes() {
-    char note[256];
+// -- NOTES ------------------------------------------------------------------
+// One note per .txt file in /home/DOCS. The list screen picks a note (or
+// makes, renames or deletes one); the editor edits a single note. The file the
+// app always used (note.txt) is simply the first note, so nothing is lost.
+constexpr const char* NOTES_DIR = "/home/DOCS";
+constexpr std::size_t NOTES_MAX = 32;
+constexpr std::size_t NOTE_SIZE = 256;     // the file system holds 255 characters per file
+
+struct NoteList {
+    char names[NOTES_MAX][notes_files::NAME_CAPACITY];
+    std::size_t count;
+};
+
+void notes_path(char* out, std::size_t capacity, const char* file_name) {
+    std::size_t length = 0;
+    for (const char* p = NOTES_DIR; *p && length + 1 < capacity; ++p) out[length++] = *p;
+    if (length + 1 < capacity) out[length++] = '/';
+    for (std::size_t i = 0; file_name[i] && length + 1 < capacity; ++i) out[length++] = file_name[i];
+    out[length] = '\0';
+}
+
+// Notes written by the old Notes app may sit in the root as /note.txt; copy
+// that into the notes folder once (the original is left alone).
+void notes_migrate_legacy() {
+    if (FS::read_file("/home/DOCS/NOTE.TXT") != nullptr) return;
+    if (const char* old_note = FS::read_file("/note.txt")) FS::create_file("/home/DOCS/NOTE.TXT", old_note);
+}
+
+void notes_load_list(NoteList& list) {
+    list.count = 0;
+    const std::size_t entries = FS::directory_entry_count(NOTES_DIR);
+    for (std::size_t index = 0; index < entries && list.count < NOTES_MAX; ++index) {
+        FS::DirectoryEntry entry{};
+        if (!FS::directory_entry(NOTES_DIR, index, entry)) continue;
+        if (entry.is_directory || !notes_files::has_txt_extension(entry.name)) continue;
+        std::size_t k = 0;
+        for (; entry.name[k] && k + 1 < notes_files::NAME_CAPACITY; ++k) list.names[list.count][k] = entry.name[k];
+        list.names[list.count][k] = '\0';
+        ++list.count;
+    }
+    notes_files::sort_names(list.names, list.count);
+}
+
+// Asks for a note name. `name` holds the starting text and receives the result
+// (without ".txt"). Returns false if cancelled. `existing` is checked so two
+// notes never share a name (`keep` is the note being renamed, which may keep its own).
+bool notes_prompt_name(const char* title, char* name, std::size_t capacity,
+                       const NoteList& existing, const char* keep) {
+    const char* error = nullptr;
+    while (true) {
+        AppFrame frame = draw_frame("NOTES", title);
+        surface::fill_pixel_rect(frame.x + 28, frame.y + 112, frame.width - 56,
+                                 frame.height - 164, {250, 249, 239});
+        surface::draw_text(frame.x + 46, frame.y + 132, "NAME", MUTED, 1);
+        const std::size_t length = text_length(name);
+        surface::fill_pixel_rect(frame.x + 46, frame.y + 152, 300, 30, {218, 231, 233});
+        surface::draw_text(frame.x + 56, frame.y + 160, name, INK, 2);
+        surface::fill_pixel_rect(frame.x + 56 + length * 12, frame.y + 160, 2, 16, TEAL);
+        surface::draw_text(frame.x + 356, frame.y + 160, ".TXT", MUTED, 2);
+        surface::draw_text(frame.x + 46, frame.y + 206,
+                           "LETTERS, NUMBERS, - AND _   UP TO 12 CHARACTERS", MUTED, 1);
+        surface::draw_text(frame.x + 46, frame.y + 226, "ENTER OK   ESC CANCEL", MUTED, 1);
+        draw_button(frame.x + 46, frame.y + 256, 64, "OK");
+        draw_button(frame.x + 122, frame.y + 256, 88, "CANCEL");
+        if (error) surface::draw_text(frame.x + 46, frame.y + frame.height - 55, error, CORAL, 1);
+        surface::present();
+
+        const std::uint8_t code = input::read_scancode();
+        if (code == 0x01 || is_close_click(frame, code)) return false;
+        std::optional<char> character;
+        if (code == input::SC_MOUSE_CLICK) {
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            if (in_rect(cx, cy, frame.x + 46, frame.y + 256, 64, 26)) character = '\n';
+            else if (in_rect(cx, cy, frame.x + 122, frame.y + 256, 88, 26)) return false;
+        } else {
+            character = input::scancode_to_ascii(code);
+        }
+        if (!character) continue;
+        error = nullptr;
+        if (*character == '\n') {
+            if (!notes_files::valid_base_name(name)) {
+                error = length == 0 ? "TYPE A NAME FIRST" : "ONLY LETTERS, NUMBERS, - AND _";
+                continue;
+            }
+            char file_name[notes_files::NAME_CAPACITY];
+            notes_files::make_file_name(name, file_name, sizeof(file_name));
+            const bool is_keep = keep && notes_files::equal_ignore_case(file_name, keep);
+            if (!is_keep && notes_files::find_name(existing.names, existing.count, file_name) >= 0) {
+                error = "A NOTE WITH THAT NAME EXISTS";
+                continue;
+            }
+            return true;
+        } else if (*character == '\b') {
+            if (length > 0) name[length - 1] = '\0';
+        } else if (length < notes_files::MAX_BASE && length + 1 < capacity &&
+                   notes_files::valid_char(*character)) {
+            name[length] = *character;
+            name[length + 1] = '\0';
+        } else if (length >= notes_files::MAX_BASE) {
+            error = "NAMES CAN BE 12 CHARACTERS AT MOST";
+        }
+    }
+}
+
+// Edits one note. Returns the status text to show on the list ("" for none).
+const char* notes_edit(const char* file_name, bool is_new) {
+    char path[48];
+    notes_path(path, sizeof(path), file_name);
+    char note[NOTE_SIZE];
     clear_text(note, sizeof(note));
     std::size_t length = 0;
-    const char* saved_note = FS::read_file("/home/DOCS/NOTE.TXT");
-    if (saved_note == nullptr) saved_note = FS::read_file("/note.txt");
-    while (saved_note && saved_note[length] != '\0' && length < sizeof(note) - 1) {
-        note[length] = saved_note[length];
-        ++length;
+    if (!is_new) {
+        const char* saved_note = FS::read_file(path);
+        while (saved_note && saved_note[length] != '\0' && length < sizeof(note) - 1) {
+            note[length] = saved_note[length];
+            ++length;
+        }
+    }
+    char subtitle[64];
+    {
+        const char* lead = "TYPE A NOTE - SAVE OR ESC WRITES ";
+        std::size_t n = 0;
+        for (; lead[n]; ++n) subtitle[n] = lead[n];
+        for (std::size_t i = 0; file_name[i] && n + 1 < sizeof(subtitle); ++i) subtitle[n++] = file_name[i];
+        subtitle[n] = '\0';
     }
     bool saved = false;
+    const char* result = "";
     while (true) {
-        AppFrame frame = draw_frame("NOTES", "TYPE A NOTE - SAVE OR ESC WRITES NOTE.TXT");
+        AppFrame frame = draw_frame("NOTES", subtitle);
         surface::fill_pixel_rect(frame.x + 28, frame.y + 112, frame.width - 56,
                                  frame.height - 164, {250, 249, 239});
 
@@ -406,18 +525,23 @@ void draw_notes() {
                                      2, 10, TEAL);
         }
         if (saved) surface::draw_text(frame.x + 46, frame.y + frame.height - 55,
-                                     "SAVED TO NOTE.TXT - PRESS A KEY", TEAL, 1);
+                                     result[0] == 'S' ? "SAVED - PRESS A KEY" : result,
+                                     result[0] == 'S' ? TEAL : CORAL, 1);
         else draw_button(frame.x + frame.width - 110, frame.y + frame.height - 46, 80, "SAVE");
         surface::present();
 
         std::uint8_t code = input::read_scancode();
-        if (saved) return;
+        if (saved) return result[0] == 'S' ? "NOTE SAVED" : result;
         const bool save_clicked = code == input::SC_MOUSE_CLICK &&
             in_rect(input::last_click_x(), input::last_click_y(),
                     frame.x + frame.width - 110, frame.y + frame.height - 46, 80, 26);
         if (code == 0x01 || is_close_click(frame, code) || save_clicked) {
             note[length] = '\0';
-            FS::create_file("/home/DOCS/NOTE.TXT", note);
+            if (length == 0 && is_new) {
+                return "EMPTY NOTE NOT CREATED";       // nothing typed: do not leave an empty file
+            }
+            if (FS::create_file(path, note)) result = "SAVED";
+            else result = "COULD NOT SAVE THE NOTE";
             saved = true;
             continue;
         }
@@ -429,6 +553,176 @@ void draw_notes() {
             if (length < sizeof(note) - 1) note[length++] = '\n';
         } else if (*character >= 32 && length < sizeof(note) - 1) {
             note[length++] = *character;
+        }
+    }
+}
+
+void draw_notes() {
+    notes_migrate_legacy();
+    static NoteList list;
+    std::size_t selected = 0;
+    std::size_t first_visible = 0;
+    const char* status = nullptr;
+    bool confirming_delete = false;
+    while (true) {
+        notes_load_list(list);
+        if (list.count == 0) selected = 0;
+        else if (selected >= list.count) selected = list.count - 1;
+        if (selected < first_visible) first_visible = selected;
+        if (selected >= first_visible + 8) first_visible = selected - 7;
+
+        AppFrame frame = draw_frame("NOTES", "PICK A NOTE");
+        surface::fill_pixel_rect(frame.x + 28, frame.y + 112, frame.width - 56,
+                                 frame.height - 156, {250, 249, 239});
+        const std::size_t bar_x = frame.x + frame.width - 28 - 252;
+        const std::size_t bar_y = frame.y + 74;
+        if (confirming_delete) {
+            draw_button(bar_x + 108, bar_y, 64, "YES");
+            draw_button(bar_x + 180, bar_y, 56, "NO");
+        } else {
+            draw_button(bar_x, bar_y, 56, "OPEN");
+            draw_button(bar_x + 64, bar_y, 48, "NEW");
+            draw_button(bar_x + 120, bar_y, 76, "RENAME");
+            draw_button(bar_x + 204, bar_y, 48, "DEL");
+        }
+        surface::draw_text(frame.x + 48, frame.y + 132,
+                           "ENTER OPEN  N NEW  R RENAME  D DELETE  ESC BACK", MUTED, 1);
+        if (list.count == 0) {
+            surface::draw_text(frame.x + 48, frame.y + 160,
+                               "NO NOTES YET - PRESS N TO MAKE ONE", MUTED, 1);
+        }
+        const std::size_t visible = list.count - first_visible < 8 ? list.count - first_visible : 8;
+        for (std::size_t row = 0; row < visible; ++row) {
+            const std::size_t index = first_visible + row;
+            const std::size_t row_y = frame.y + 158 + row * 32;
+            fx::add(frame.x + 40, row_y - 4, frame.width - 80, 26);
+            if (index == selected) {
+                surface::fill_pixel_rect(frame.x + 40, row_y - 4, frame.width - 80, 26, {217, 238, 234});
+            }
+            surface::draw_text(frame.x + 54, row_y, list.names[index],
+                               index == selected ? INK : MUTED, 1);
+        }
+        if (confirming_delete && list.count > 0) {
+            char question[96];
+            const char* lead = "DELETE ";
+            std::size_t n = 0;
+            for (; lead[n]; ++n) question[n] = lead[n];
+            for (std::size_t i = 0; list.names[selected][i] && n + 1 < sizeof(question) - 22; ++i)
+                question[n++] = list.names[selected][i];
+            const char* tail = "?  Y YES   N NO";
+            for (std::size_t i = 0; tail[i]; ++i) question[n++] = tail[i];
+            question[n] = '\0';
+            surface::draw_text(frame.x + 48, frame.y + frame.height - 52, question, CORAL, 1);
+        } else if (status) {
+            surface::draw_text(frame.x + 48, frame.y + frame.height - 52, status, TEAL, 1);
+        }
+        surface::present();
+
+        const std::uint8_t code = input::read_scancode();
+        if (is_close_click(frame, code)) return;
+        if (code == 0x01) {
+            if (confirming_delete) { confirming_delete = false; status = nullptr; continue; }
+            return;
+        }
+        std::optional<char> character;
+        if (code == input::SC_MOUSE_CLICK) {
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            if (confirming_delete) {
+                if (in_rect(cx, cy, bar_x + 108, bar_y, 64, 26)) character = 'y';
+                else if (in_rect(cx, cy, bar_x + 180, bar_y, 56, 26)) character = 'n';
+            } else if (in_rect(cx, cy, bar_x, bar_y, 56, 26)) {
+                character = '\n';
+            } else if (in_rect(cx, cy, bar_x + 64, bar_y, 48, 26)) {
+                character = 'n';
+            } else if (in_rect(cx, cy, bar_x + 120, bar_y, 76, 26)) {
+                character = 'r';
+            } else if (in_rect(cx, cy, bar_x + 204, bar_y, 48, 26)) {
+                character = 'd';
+            } else {
+                // A click on a row selects it; clicking the selected row opens it.
+                for (std::size_t row = 0; row < visible; ++row) {
+                    if (in_rect(cx, cy, frame.x + 40, frame.y + 158 + row * 32 - 4, frame.width - 80, 26)) {
+                        if (first_visible + row == selected) character = '\n';
+                        else selected = first_visible + row;
+                        break;
+                    }
+                }
+            }
+        } else {
+            character = input::scancode_to_ascii(code);
+        }
+        if (!character) continue;
+        const char key = *character;
+        if (confirming_delete) {
+            if ((key == 'y' || key == 'Y') && list.count > 0) {
+                char path[48];
+                notes_path(path, sizeof(path), list.names[selected]);
+                status = FS::remove_file(path) ? "NOTE DELETED" : "COULD NOT DELETE THE NOTE";
+                if (selected > 0) --selected;
+            } else {
+                status = nullptr;
+            }
+            confirming_delete = false;
+            continue;
+        }
+        status = nullptr;
+        if ((key == 'j' || key == 's') && selected + 1 < list.count) {
+            ++selected;
+        } else if ((key == 'k' || key == 'w') && selected > 0) {
+            --selected;
+        } else if (key == '\n' && list.count > 0) {
+            status = notes_edit(list.names[selected], false);
+            if (status[0] == '\0') status = nullptr;
+        } else if (key == 'n' || key == 'N') {
+            if (list.count >= NOTES_MAX) { status = "TOO MANY NOTES (32 AT MOST)"; continue; }
+            char name[notes_files::NAME_CAPACITY];
+            clear_text(name, sizeof(name));
+            if (notes_prompt_name("NEW NOTE", name, sizeof(name), list, nullptr)) {
+                char file_name[notes_files::NAME_CAPACITY];
+                notes_files::make_file_name(name, file_name, sizeof(file_name));
+                status = notes_edit(file_name, true);
+                notes_load_list(list);
+                const int at = notes_files::find_name(list.names, list.count, file_name);
+                if (at >= 0) selected = static_cast<std::size_t>(at);
+            }
+        } else if ((key == 'r' || key == 'R') && list.count > 0) {
+            char old_name[notes_files::NAME_CAPACITY];
+            for (std::size_t k = 0; k < sizeof(old_name); ++k) old_name[k] = list.names[selected][k];
+            char name[notes_files::NAME_CAPACITY];
+            notes_files::base_name(old_name, name, sizeof(name));
+            if (!notes_files::valid_base_name(name)) clear_text(name, sizeof(name));
+            if (notes_prompt_name("RENAME NOTE", name, sizeof(name), list, old_name)) {
+                char new_name[notes_files::NAME_CAPACITY];
+                notes_files::make_file_name(name, new_name, sizeof(new_name));
+                if (notes_files::equal_ignore_case(new_name, old_name)) {
+                    status = "NAME UNCHANGED";                       // same name (or only the case differs)
+                } else {
+                    char old_path[48];
+                    char new_path[48];
+                    notes_path(old_path, sizeof(old_path), old_name);
+                    notes_path(new_path, sizeof(new_path), new_name);
+                    // Write the copy first and delete the original only once the copy exists,
+                    // so a failure can never lose the note.
+                    char content[NOTE_SIZE];
+                    clear_text(content, sizeof(content));
+                    const char* source = FS::read_file(old_path);
+                    if (source) {                    // copy first: the file system may reuse its buffer
+                        for (std::size_t k = 0; source[k] && k + 1 < sizeof(content); ++k) content[k] = source[k];
+                    }
+                    if (source != nullptr && FS::create_file(new_path, content)) {
+                        FS::remove_file(old_path);
+                        status = "NOTE RENAMED";
+                        notes_load_list(list);
+                        const int at = notes_files::find_name(list.names, list.count, new_name);
+                        if (at >= 0) selected = static_cast<std::size_t>(at);
+                    } else {
+                        status = "COULD NOT RENAME THE NOTE";
+                    }
+                }
+            }
+        } else if ((key == 'd' || key == 'D') && list.count > 0) {
+            confirming_delete = true;
         }
     }
 }
