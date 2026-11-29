@@ -661,7 +661,7 @@ void draw_file_manager() {
         }
         if (!previewing) {
             surface::draw_text(frame.x + 48, frame.y + 132,
-                               "CLICK A ROW, THEN OPEN  (KEYS: ENTER D ESC)", MUTED, 1);
+                               "CLICK A ROW, THEN OPEN  (KEYS: ARROWS ENTER D ESC)", MUTED, 1);
             if (status_message != nullptr) {
                 surface::draw_text(frame.x + 48, frame.y + frame.height - 52,
                                    status_message, status_message[0] == 'S' ? CORAL : TEAL, 1);
@@ -717,7 +717,30 @@ void draw_file_manager() {
         }
 
         surface::present();
-        const std::uint8_t scancode = input::read_scancode();
+        // Wait for something that changes the screen. Key releases, the 0xE0
+        // prefix of the arrow keys and keys the app does not use change nothing,
+        // so they must not redraw: redrawing the whole window for each of them
+        // is what made the list flicker.
+        std::uint8_t scancode = 0;
+        std::optional<char> character;
+        while (true) {
+            scancode = input::read_scancode();
+            if (scancode == input::SC_MOUSE_CLICK || scancode == 0x01) break;
+            if (auto arrow = input::decode_arrow_key(scancode)) {
+                // Up/Down move the selection like W/S. Left goes up a folder
+                // (Backspace) and Right opens (Enter). Right is not mapped to
+                // 'D', which deletes.
+                switch (*arrow) {
+                case input::ArrowKey::Up: character = 'w'; break;
+                case input::ArrowKey::Down: character = 's'; break;
+                case input::ArrowKey::Left: character = '\b'; break;
+                case input::ArrowKey::Right: character = '\n'; break;
+                }
+                break;
+            }
+            character = input::scancode_to_ascii(scancode);
+            if (character) break;
+        }
         if (is_close_click(frame, scancode)) return;
         if (scancode == 0x01) {
             if (previewing) previewing = false;
@@ -727,7 +750,6 @@ void draw_file_manager() {
             first_visible = 0;
             continue;
         }
-        std::optional<char> character;
         if (scancode == input::SC_MOUSE_CLICK) {
             const int cx = input::last_click_x();
             const int cy = input::last_click_y();
@@ -751,8 +773,6 @@ void draw_file_manager() {
                     }
                 }
             }
-        } else {
-            character = input::scancode_to_ascii(scancode);
         }
         if (!character) continue;
         if (previewing) {

@@ -36,7 +36,10 @@ std::optional<char> scancode_to_ascii(std::uint8_t code) {
     return Drivers::Keyboard::scancode_to_ascii(code);
 }
 
-std::optional<ArrowKey> read_arrow_key() {
+std::optional<ArrowKey> decode_arrow_key(std::uint8_t scancode) {
+    static ArrowDecoder decoder;
+    ArrowKey key;
+    if (decoder.feed(scancode, key)) return key;
     return std::nullopt;
 }
 

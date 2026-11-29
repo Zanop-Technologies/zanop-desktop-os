@@ -1,5 +1,6 @@
 #pragma once
 #include "types.hpp"
+#include "arrow_keys.hpp"
 
 // Central input adapter for the desktop shell. It keeps keyboard and
 // PS/2 mouse callers independent of the kernel driver namespaces.
@@ -28,20 +29,16 @@ std::uint8_t read_scancode();                    // blocks until a key event or 
 std::optional<std::uint8_t> try_read_scancode();  // non-blocking
 std::optional<char> scancode_to_ascii(std::uint8_t code);
 
-enum class ArrowKey { Up, Down, Left, Right };
-
 struct MouseEvent {
 	int delta_x;
 	int delta_y;
 	std::uint8_t buttons;
 };
 
-// Always returns std::nullopt for now -- arrow keys send an 0xE0
-// prefix byte followed by a second scancode (PS/2 Scan Code Set 1),
-// which nothing in the kernel's keyboard driver currently decodes.
-// This returns nothing rather than silently doing the wrong thing;
-// wire this up once 0xE0-prefix handling lands in the kernel.
-std::optional<ArrowKey> read_arrow_key();
+// Arrow keys arrive as an 0xE0 prefix byte followed by a second scancode (see
+// arrow_keys.hpp). Pass EVERY scancode a screen reads to this, in order; it
+// returns the arrow when one is pressed and nullopt for anything else.
+std::optional<ArrowKey> decode_arrow_key(std::uint8_t scancode);
 std::optional<MouseEvent> try_read_mouse_event();
 bool mouse_available();
 std::uint8_t mouse_init_error();
