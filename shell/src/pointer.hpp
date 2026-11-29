@@ -26,6 +26,28 @@ inline int shown_y = 0;
 inline bool left_down = false;  // last seen state of the left button
 inline bool enabled = true;     // false while a screen draws its own pointer
 inline bool compositing = false;
+enum class Shape { automatic, arrow, hand, text, grab, grabbing, resize, wait, forbidden };
+inline Shape shape = Shape::automatic;
+inline void set_shape(Shape value) { shape = value; }
+
+inline const char* const* glyph(Shape value) {
+    static const char* const arrow[] = {"#           ","##          ","#.#         ","#..#        ","#...#       ","#....#      ","#.....#     ","#......#    ","#.......#   ","#....#####  ","#..#.#      ","#.# #.#     ","##  #.#     ","#    #.#    ","     ###    ","            "};
+    static const char* const hand[] = {"    ##","    #.#","    #.#","    #.#","    #.###","    #.#.##"," ## #.#.#.#"," #.##.....#","  #.......#","  #.......#","   #......#","   #......#","    #....#","    ######","",""};
+    static const char* const text[] = {"  #######","     #","     #","     #","     #","     #","     #","     #","     #","     #","     #","     #","     #","  #######","",""};
+    static const char* const grab[] = {"  ## ##"," #.###.##"," #.#.#.#.#"," #.......#"," #.......#"," #.......#"," #.......#","  #.....#","  #######","","","","","","",""};
+    static const char* const resize[] = {"#           ","##          ","###         ","#..#        ","    #       ","     #      ","      #     ","       #    ","        #   ","        #..#","         ###","          ##","           #","","",""};
+    static const char* const wait[] = {" ########"," #......#","  #....#","   #..#","    ##","    ##","   #..#","  #....#"," #......#"," ########","","","","","",""};
+    static const char* const forbidden[] = {"   #####","  #.....#"," #.#.....#"," #..#....#"," #...#...#"," #....#..#"," #.....#.#","  #.....#","   #####","","","","","","",""};
+    switch (value) {
+        case Shape::hand: return hand;
+        case Shape::text: return text;
+        case Shape::grab: case Shape::grabbing: return grab;
+        case Shape::resize: return resize;
+        case Shape::wait: return wait;
+        case Shape::forbidden: return forbidden;
+        default: return arrow;
+    }
+}
 inline std::uint32_t underlay[WIDTH * HEIGHT];
 
 inline void center() {
@@ -45,9 +67,18 @@ inline void overlay() {
     for (std::size_t row = 0; row < HEIGHT; ++row)
         for (std::size_t column = 0; column < WIDTH; ++column)
             underlay[row * WIDTH + column] = surface::read_pixel_raw(x + column, y + row);
-    surface::fill_pixel_rect(x, y, 12, 16, {5, 15, 22});
-    surface::fill_pixel_rect(x + 2, y + 2, 8, 12, {244, 248, 242});
-    surface::fill_pixel_rect(x + 4, y + 8, 4, 2, {83, 220, 206});
+    const Shape active = shape == Shape::automatic
+        ? (fx::cur >= 0 ? Shape::hand : Shape::arrow) : shape;
+    const auto rows = glyph(active);
+    for (std::size_t row = 0; row < HEIGHT; ++row) {
+        for (std::size_t col = 0; col < WIDTH && rows[row][col]; ++col) {
+            const char pixel = rows[row][col];
+            if (pixel == '#') surface::draw_pixel(x + col, y + row, {5, 15, 22});
+            else if (pixel == '.') surface::draw_pixel(x + col, y + row,
+                left_down || active == Shape::grabbing ? surface::Color{83, 220, 206}
+                                                      : surface::Color{244, 248, 242});
+        }
+    }
     compositing = true;
     surface::present_rect(x, y, WIDTH, HEIGHT);
     compositing = false;
