@@ -6,6 +6,10 @@ launcher, windows, and built-in apps all render as pixels.
 
 ## Desktop and Apps
 
+- Use **View > Desktop Pins** to toggle desktop shortcuts. Checked apps are pinned;
+  unpinned apps remain available in Start and Apps. Preferences are saved on a
+  mounted filesystem; without one, changes last only for the current session.
+  A failed save leaves the previous selection in place.
 - Calculator accepts integer expressions using the keyboard or on-screen keys.
 - Notes saves to the filesystem when you press Esc.
 - Files lists stored files and previews readable text files; use `J`/`K`
@@ -70,8 +74,8 @@ bootloader grants a framebuffer larger than that.
 ## Installed State
 The installer writes `/system/BARKS.CFG` on success. When that file is
 present the desktop drops the Setup/install shortcut -- it, the Start menu
-entry, and the click hit-test all read one shared tile table from
-`desktop_tiles()`, so they cannot disagree -- and the first boot afterwards
+entry and the desktop tiles both honor the installed state. Painting and
+hit testing share `desktop_tiles()`, while the launcher uses `desktop_apps()` -- and the first boot afterwards
 shows a one-time notice that the install shortcut may be removed. The
 notice is dismissed by any keypress and does not return on later boots.
 
