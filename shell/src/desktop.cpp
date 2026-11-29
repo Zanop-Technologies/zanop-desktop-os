@@ -55,6 +55,49 @@ constexpr DesktopTile TILES_INSTALLED[] = {
     {"terminal",132, 262},
 };
 
+constexpr char PINS_PATH[] = "/system/PINS.CFG";
+constexpr std::size_t PIN_COUNT = sizeof(TILES_NOT_INSTALLED) / sizeof(TILES_NOT_INSTALLED[0]);
+static_assert(PIN_COUNT == 8);
+constexpr unsigned ALL_PINS = (1u << PIN_COUNT) - 1;
+constexpr unsigned SETUP_PIN = 1u << 4;
+unsigned pin_mask = ALL_PINS;
+DesktopTile visible_tiles[PIN_COUNT];
+
+unsigned pin_bit(const char* app) {
+    if (!app) return 0;
+    for (std::size_t i = 0; i < PIN_COUNT; ++i) {
+        const char* a = app;
+        const char* b = TILES_NOT_INSTALLED[i].app;
+        while (*a && *a == *b) { ++a; ++b; }
+        if (*a == *b) return 1u << i;
+    }
+    return 0;
+}
+
+unsigned available_pins() {
+    return install_shortcut_removed ? ALL_PINS & ~SETUP_PIN : ALL_PINS;
+}
+
+void load_pins() {
+    pin_mask = available_pins();
+    if (!FS::is_mounted()) return;
+    std::uint8_t data[6];
+    std::size_t size = 0;
+    if (!FS::read_file(PINS_PATH, data, sizeof(data), size) ||
+        size != sizeof(data) || data[0] != 'P' || data[1] != 'I' ||
+        data[2] != 'N' || data[3] != '1' ||
+        (static_cast<unsigned>(data[4]) ^ data[5]) != ALL_PINS) return;
+    pin_mask = data[4] & available_pins();
+}
+
+bool save_pins(unsigned mask) {
+    const std::uint8_t data[] = {
+        'P', 'I', 'N', '1', static_cast<std::uint8_t>(mask),
+        static_cast<std::uint8_t>(mask ^ ALL_PINS)
+    };
+    return FS::write_file(PINS_PATH, data, sizeof(data));
+}
+
 // Icon + label for one app, matched by the same string the tile table uses.
 // Setup and Settings deliberately share an icon in this build, as they did
 // before the installed-state change.
@@ -75,7 +118,7 @@ const char* label_for_app(const char* app) {
     if (app[0] == 'n') return "NOTES";
     if (app[0] == 'f') return "FILES";
     if (app[0] == 't') return "TERMINAL";
-    if (app[0] == 's' && app[1] == 'e') return "SETUP";
+    if (app[0] == 's' && app[1] == 'e' && app[3] == 'u') return "SETUP";
     return "SETTINGS";
 }
 
@@ -162,6 +205,7 @@ bool install_shortcut_available() {
 // Called once at shell startup, before the first background draw.
 void detect_installation() {
     detect_install_state();
+    load_pins();
 }
 
 // The notice is shown on the first frame after boot; the caller dismisses it
@@ -181,13 +225,31 @@ void set_warm_theme(bool enabled) {
 const std::uint8_t* app_icon(const char* app) { return icon_for_app(app); }
 const char* app_name(const char* app) { return label_for_app(app); }
 
-const DesktopTile* desktop_tiles(std::size_t& count) {
-    if (install_shortcut_removed) {
-        count = sizeof(TILES_INSTALLED) / sizeof(TILES_INSTALLED[0]);
-        return TILES_INSTALLED;
+bool app_pinned(const char* app) {
+    return (pin_mask & available_pins() & pin_bit(app)) != 0;
+}
+
+PinResult toggle_desktop_pin(const char* app) {
+    const unsigned bit = pin_bit(app) & available_pins();
+    if (!bit) return PinResult::Failed;
+    const unsigned next = (pin_mask ^ bit) & available_pins();
+    if (!FS::is_mounted()) {
+        pin_mask = next;
+        return PinResult::SessionOnly;
     }
-    count = sizeof(TILES_NOT_INSTALLED) / sizeof(TILES_NOT_INSTALLED[0]);
-    return TILES_NOT_INSTALLED;
+    if (!save_pins(next)) return PinResult::Failed;
+    pin_mask = next;
+    return PinResult::Saved;
+}
+
+const DesktopTile* desktop_tiles(std::size_t& count) {
+    const DesktopTile* layout = install_shortcut_removed ? TILES_INSTALLED : TILES_NOT_INSTALLED;
+    const std::size_t total = install_shortcut_removed
+        ? sizeof(TILES_INSTALLED) / sizeof(TILES_INSTALLED[0]) : PIN_COUNT;
+    count = 0;
+    for (std::size_t i = 0; i < total; ++i)
+        if (app_pinned(layout[i].app)) visible_tiles[count++] = layout[i];
+    return visible_tiles;
 }
 
 const char* const* desktop_apps(std::size_t& count) {
