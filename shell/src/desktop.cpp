@@ -1,6 +1,7 @@
 #include "desktop.hpp"
 #include "../../compositor/src/surface.hpp"
 #include "embedded_icons.hpp"
+#include "fx.hpp"
 #include "../../../zanop-kernel/src/fs/fs.hpp"
 
 namespace desktop_shell {
@@ -95,6 +96,7 @@ void draw_removal_notice(std::size_t width) {
 
 void draw_app_icon(std::size_t x, std::size_t y, const std::uint8_t* pixels,
                    const char* label) {
+    fx::add(x > 8 ? x - 8 : 0, y > 4 ? y - 4 : 0, 64, 68);   // same box the click test uses
     surface::draw_rgb_bitmap(x, y, ICON_SIZE, ICON_SIZE, pixels);
     surface::draw_text(x, y + ICON_SIZE + 5, label, WHITE, 1);
 }
@@ -175,6 +177,9 @@ bool removal_notice_visible() {
 void set_warm_theme(bool enabled) {
     warm_theme = enabled;
 }
+
+const std::uint8_t* app_icon(const char* app) { return icon_for_app(app); }
+const char* app_name(const char* app) { return label_for_app(app); }
 
 const DesktopTile* desktop_tiles(std::size_t& count) {
     if (install_shortcut_removed) {

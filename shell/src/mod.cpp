@@ -4,6 +4,8 @@
 #include "launcher.hpp"
 #include "apps_gui.hpp"
 #include "pointer.hpp"
+#include "menubar.hpp"
+#include "fx.hpp"
 #include "../../compositor/src/window.hpp"
 #include "../../compositor/src/surface.hpp"
 #include "../../input/src/input.hpp"
@@ -27,6 +29,10 @@ constexpr std::uint8_t SC_T_MAKE     = 0x14;
 // already installed, since the Setup/install shortcut is no longer offered.
 constexpr std::size_t ICON_SPAN = 56;
 void redraw(bool menu_open, compositor::Window* menu);
+void redraw_opening(bool menu_open, compositor::Window* menu);
+
+// Which top-bar drop-down (menubar::FILE ...) is open, or menubar::NONE.
+int g_dropdown = menubar::NONE;
 
 const char* app_at(int x, int y) {
     // Reads the same tile table the desktop painter uses, so removing the
@@ -55,20 +61,73 @@ void launch_app(const char* app, bool& menu_open, compositor::Window& menu) {
         pointer::enabled = true;
         pointer::left_down = false; // Setup consumed the button events itself
     }
-    else if (surface::graphics_available()) run_graphical_app(app);
+    else if (surface::graphics_available()) {
+        // Show the app on the taskbar for as long as it is open.
+        set_open_app(app);
+        const std::size_t screen_width = surface::pixel_width();
+        const std::size_t screen_height = surface::pixel_height();
+        const std::size_t bar_y = screen_height > 56 ? screen_height - 56 : 0;
+        for (int percent = 25; percent <= 100; percent += 25) {   // button grows in
+            set_open_progress(percent);
+            draw_bottom_bar();
+            surface::present_rect(0, bar_y, screen_width, screen_height - bar_y);
+            if (percent < 100) fx::delay_ms(18);
+        }
+        run_graphical_app(app);
+        set_open_app(nullptr);
+    }
     else Apps::launch(app);
     redraw(menu_open, &menu);
 }
 
-void redraw(bool menu_open, compositor::Window* menu) {
+// Runs one drop-down item: a theme switch, or an app / screen to open.
+void run_action(const char* action, bool& menu_open, compositor::Window& menu) {
+    g_dropdown = menubar::NONE;
+    if (menubar::same(action, "theme-ocean")) { set_warm_theme(false); redraw(menu_open, &menu); }
+    else if (menubar::same(action, "theme-ember")) { set_warm_theme(true); redraw(menu_open, &menu); }
+    else launch_app(action, menu_open, menu);
+}
+
+// Paints the whole desktop (and any open menu) into the back buffer only.
+void paint_desktop(bool menu_open, compositor::Window* menu) {
     VGA::writer.clear_screen();
+    fx::clear();                       // clickable areas are re-registered as things draw
     draw_background();
     draw_top_bar();
     draw_bottom_bar();
-    if (menu_open && menu) menu->draw();
+    if (menu_open && menu) {
+        menu->draw();
+        register_start_menu_hot();
+    }
+    menubar::draw(g_dropdown);
+}
+
+void redraw(bool menu_open, compositor::Window* menu) {
+    paint_desktop(menu_open, menu);
     // Everything above landed in the back buffer; one present() flips the
     // finished frame out, so the user never sees a half-drawn desktop.
     surface::present();
+}
+
+// Like redraw(), but a menu that has just opened slides down instead of
+// appearing at once.
+void redraw_opening(bool menu_open, compositor::Window* menu) {
+    if (!surface::graphics_available() || (g_dropdown == menubar::NONE && !menu_open)) {
+        redraw(menu_open, menu);
+        return;
+    }
+    paint_desktop(menu_open, menu);
+    if (g_dropdown != menubar::NONE) {
+        menubar::Item list[12];
+        const std::size_t n = menubar::items(g_dropdown, list);
+        fx::slide_down(menubar::menu_x(g_dropdown), menubar::BAR_HEIGHT,
+                       menubar::MENU_WIDTH + 6, n * menubar::ITEM_HEIGHT + 14);
+    } else {
+        std::size_t x, y, w, h;
+        start_menu_bounds(x, y, w, h);
+        fx::slide_down(x, y, w + 10, h + 12);
+    }
+    surface::present();                // settle the whole frame (hides any leftovers)
 }
 
 } // namespace
@@ -103,10 +162,39 @@ void run() {
                 const bool start_clicked = click_x >= 18 && click_x < 134 &&
                     click_y >= static_cast<int>(screen_height > 56 ? screen_height - 46 : 0) &&
                     click_y < static_cast<int>(screen_height > 10 ? screen_height - 10 : screen_height);
+                const int label = menubar::label_at(click_x, click_y);
+                const bool bar_row = click_y >= static_cast<int>(screen_height > 56 ? screen_height - 56 : 0);
+                const std::size_t screen_width = surface::pixel_width();
+                const bool desktop_clicked = bar_row && click_x >= 156 && click_x < 240;
+                const bool apps_count_clicked = bar_row && screen_width > 112 &&
+                    click_x >= static_cast<int>(screen_width - 112);
                 if (start_clicked) {
+                    g_dropdown = menubar::NONE;
                     menu_open = !menu_open;
                     if (menu_open) menu = make_start_menu();
+                    redraw_opening(menu_open, &menu);
+                } else if (label != menubar::NONE) {
+                    // Clicking the open label again closes it.
+                    g_dropdown = (g_dropdown == label) ? menubar::NONE : label;
+                    menu_open = false;
+                    redraw_opening(menu_open, &menu);
+                } else if (g_dropdown != menubar::NONE) {
+                    const int item = menubar::item_at(g_dropdown, click_x, click_y);
+                    if (item >= 0) {
+                        menubar::Item list[12];
+                        menubar::items(g_dropdown, list);
+                        run_action(list[item].action, menu_open, menu);
+                    } else {
+                        g_dropdown = menubar::NONE;      // click elsewhere closes it
+                        redraw(menu_open, &menu);
+                    }
+                } else if (desktop_clicked) {
+                    menu_open = false;                   // DESKTOP: back to the bare desktop
                     redraw(menu_open, &menu);
+                } else if (apps_count_clicked) {
+                    g_dropdown = menubar::APPS;          // "N APPS": the apps list
+                    menu_open = false;
+                    redraw_opening(menu_open, &menu);
                 } else if (menu_open) {
                     if (const char* app = app_for_pointer(
                             static_cast<std::size_t>(click_x),
@@ -138,9 +226,10 @@ void run() {
             if (sc == SC_S && !menu_open) {
                 menu = make_start_menu();
                 menu_open = true;
-                redraw(menu_open, &menu);
-            } else if (sc == SC_ESC && menu_open) {
+                redraw_opening(menu_open, &menu);
+            } else if (sc == SC_ESC && (menu_open || g_dropdown != menubar::NONE)) {
                 menu_open = false;
+                g_dropdown = menubar::NONE;
                 redraw(menu_open, &menu);
             } else if (menu_open) {
                 if (auto ascii = input::scancode_to_ascii(sc)) {

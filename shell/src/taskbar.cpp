@@ -3,6 +3,9 @@
 #include "../../compositor/src/surface.hpp"
 #include "../../input/src/input.hpp"
 #include "embedded_icons.hpp"
+#include "desktop.hpp"
+#include "fx.hpp"
+#include "menubar.hpp"
 
 // NOTE: no live clock here yet -- the kernel's RTC driver's real
 // current namespace hasn't been confirmed this session (same risk
@@ -14,6 +17,14 @@ namespace desktop_shell {
 
 const char* BUILD_NAME = "Zanop Desktop OS -- Build \"Chicago\" (C++)";
 
+namespace {
+const char* g_open_app = nullptr;
+int g_open_progress = 100;   // 0..100: how far the button has grown in
+} // namespace
+
+void set_open_app(const char* app) { g_open_app = app; g_open_progress = 100; }
+void set_open_progress(int percent) { g_open_progress = percent < 0 ? 0 : (percent > 100 ? 100 : percent); }
+
 void draw_top_bar() {
     if (surface::graphics_available()) {
         const std::size_t width = surface::pixel_width();
@@ -22,6 +33,12 @@ void draw_top_bar() {
         surface::draw_rgb_bitmap(18, 1, ICON_SIZE, ICON_SIZE, ICON_LAUNCHER_RGB);
         surface::draw_text(64, 15, "ZANOP", {238, 245, 248}, 2);
         surface::draw_text(190, 18, "FILE   VIEW   APPS   SYSTEM", {165, 184, 193}, 1);
+        for (int m = menubar::FILE; m <= menubar::SYSTEM; ++m) {     // same boxes label_at() hits
+            const std::size_t left = menubar::menu_x(m);
+            const std::size_t right = menubar::LABEL_X +
+                (menubar::label_offset(m) + menubar::label_length(m)) * menubar::CHAR_WIDTH + 8;
+            fx::add(left, 6, right - left, 30);
+        }
         if (width >= 800) {
             const wifi::Manager& net = wifi::manager();
             char text[32];
@@ -72,11 +89,39 @@ void draw_bottom_bar() {
         const std::size_t bar_y = height > 56 ? height - 56 : 0;
         surface::fill_pixel_rect(0, bar_y, width, height - bar_y, {12, 24, 36});
         surface::fill_pixel_rect(18, bar_y + 10, 116, 36, {83, 220, 206});
+        fx::add(18, bar_y + 10, 116, 36);
+        fx::add(156, bar_y + 10, 84, 36);
+        if (width > 112) fx::add(width - 112, bar_y + 10, 104, 36);
         surface::draw_text(38, bar_y + 22, "START", {12, 24, 36}, 1);
         surface::fill_pixel_rect(150, bar_y + 10, 2, 36, {62, 83, 94});
         surface::draw_text(172, bar_y + 22, "DESKTOP", {238, 245, 248}, 1);
+        if (g_open_app) {
+            // Button for the open app: its icon and name, highlighted, with a
+            // cyan underline. It sits clear of DESKTOP (x 156-240) and of the
+            // "N APPS" area at the right edge.
+            const char* name = app_name(g_open_app);
+            std::size_t len = 0;
+            while (name[len]) ++len;
+            const std::size_t button_x = 256;
+            const std::size_t button_w = ICON_SIZE + 24 + len * 6;
+            const std::size_t grown_w = button_w * static_cast<std::size_t>(g_open_progress) / 100;
+            surface::fill_pixel_rect(button_x, bar_y + 4, grown_w, 48, {30, 52, 66});
+            surface::fill_pixel_rect(button_x, bar_y + 49, grown_w, 3, {83, 220, 206});
+            if (g_open_progress >= 100) {          // contents appear once it has grown
+                surface::draw_rgb_bitmap(button_x + 8, bar_y + 8, ICON_SIZE, ICON_SIZE,
+                                         app_icon(g_open_app));
+                surface::draw_text(button_x + ICON_SIZE + 16, bar_y + 22, name,
+                                   {238, 245, 248}, 1);
+            }
+        }
+        std::size_t app_count = 0;
+        desktop_apps(app_count);
+        char apps_text[12] = {0};
+        apps_text[0] = static_cast<char>('0' + app_count % 10);
+        const char* suffix = " APPS";
+        for (std::size_t i = 0; suffix[i]; ++i) apps_text[1 + i] = suffix[i];
         surface::draw_text(width > 112 ? width - 102 : 8, bar_y + 22,
-                           "6 APPS", {165, 184, 193}, 1);
+                           apps_text, {165, 184, 193}, 1);
         return;
     }
 

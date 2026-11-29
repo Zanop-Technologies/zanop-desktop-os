@@ -14,6 +14,11 @@ struct DesktopTile {
     std::size_t y;
 };
 
+// Icon bitmap (ICON_SIZE square, RGB) and display label for an app name; the
+// same ones the desktop tiles use, so the taskbar button matches the tile.
+const std::uint8_t* app_icon(const char* app);
+const char* app_name(const char* app);
+
 // Rebuilt whenever the installed state changes; see desktop.cpp.
 const DesktopTile* desktop_tiles(std::size_t& count);
 // Every app reachable from the desktop grid, in tile order.

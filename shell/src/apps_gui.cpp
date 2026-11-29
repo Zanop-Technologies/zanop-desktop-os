@@ -3,6 +3,7 @@
 #include "taskbar.hpp"
 #include "legacy_shell.hpp"
 #include "pointer.hpp"
+#include "fx.hpp"
 #include "wifi.hpp"
 #include "../../compositor/src/surface.hpp"
 #include "../../input/src/input.hpp"
@@ -104,6 +105,8 @@ AppFrame draw_frame(const char* title, const char* subtitle) {
     const std::size_t height = screen_height > 520 ? 440
         : (screen_height > 112 ? screen_height - 112 : screen_height);
     AppFrame frame{(screen_width - width) / 2, (screen_height - height) / 2, width, height};
+    fx::clear();                                   // a fresh screen: re-register what is clickable
+    fx::add(frame.x + frame.width - 46, frame.y + 8, 40, 40);   // close square
 
     surface::fill_pixel_rect(frame.x + 9, frame.y + 10, frame.width, frame.height, {7, 16, 25});
     surface::fill_pixel_rect(frame.x, frame.y, frame.width, frame.height, PANEL);
@@ -142,6 +145,34 @@ std::optional<std::uint8_t> wait_for_input(unsigned spins) {
         if (auto code = input::try_read_scancode()) return code;
         if (spins == 0) return std::nullopt;
     }
+}
+
+// -- mouse-aware input for the Settings and Wi-Fi screens -------------------
+struct UiEvent {
+    bool is_click;
+    std::uint8_t scancode;
+    int x;
+    int y;
+};
+
+// A clickable button: filled box with a label.
+void draw_button(std::size_t x, std::size_t y, std::size_t w, const char* label) {
+    fx::add(x, y, w, 26);
+    surface::fill_pixel_rect(x, y, w, 26, {208, 222, 226});
+    surface::fill_pixel_rect(x, y + 24, w, 2, TEAL);
+    surface::draw_text(x + 10, y + 7, label, INK, 1);
+}
+
+// Waits for a key press or a mouse click (the pointer is handled by the input layer).
+UiEvent wait_ui_event() {
+    const std::uint8_t code = input::read_scancode();
+    if (code == input::SC_MOUSE_CLICK) return {true, 0, input::last_click_x(), input::last_click_y()};
+    return {false, code, 0, 0};
+}
+
+bool close_clicked(const AppFrame& frame, const UiEvent& e) {
+    return e.is_click &&
+           in_rect(e.x, e.y, frame.x + frame.width - 46, frame.y + 8, 40, 40);
 }
 
 void draw_clock() {
@@ -230,7 +261,10 @@ void draw_calculator() {
     const char* keys[] = {"7", "8", "9", "/", "4", "5", "6", "*",
                           "1", "2", "3", "-", "0", ".", "=", "+"};
     while (true) {
-        AppFrame frame = draw_frame("CALCULATOR", "TYPE AN EXPRESSION, THEN PRESS ENTER");
+        AppFrame frame = draw_frame("CALCULATOR", "CLICK THE KEYS OR TYPE, THEN ENTER");
+        const std::size_t tool_x = frame.x + frame.width - 32 - 56;
+        draw_button(tool_x - 64, frame.y + 70, 56, "CLR");
+        draw_button(tool_x, frame.y + 70, 56, "DEL");
         surface::fill_pixel_rect(frame.x + 32, frame.y + 112, frame.width - 64, 62, {218, 231, 233});
         surface::draw_text(frame.x + 50, frame.y + 132,
                            expression[0] ? expression : "0", INK, 2);
@@ -246,6 +280,7 @@ void draw_calculator() {
             const std::size_t x = frame.x + 32 + col * (key_width + 8);
             const std::size_t y = frame.y + 198 + row * (key_height + 8);
             const Color key_color = col == 3 ? Color{83, 180, 194} : Color{220, 231, 233};
+            fx::add(x, y, key_width, key_height);
             surface::fill_pixel_rect(x, y, key_width, key_height, key_color);
             surface::draw_text(x + key_width / 2 - 3, y + 17, keys[index], INK, 1);
         }
@@ -253,7 +288,29 @@ void draw_calculator() {
         surface::present();
         std::uint8_t code = input::read_scancode();
         if (code == 0x01 || is_close_click(frame, code)) return;
-        auto character = input::scancode_to_ascii(code);
+        std::optional<char> character;
+        if (code == input::SC_MOUSE_CLICK) {
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            if (in_rect(cx, cy, tool_x, frame.y + 70, 56, 26)) {
+                character = '\b';
+            } else if (in_rect(cx, cy, tool_x - 64, frame.y + 70, 56, 26)) {
+                clear_text(expression, sizeof(expression));
+                has_result = false;
+                continue;
+            } else {
+                for (std::size_t index = 0; index < 16; ++index) {
+                    const std::size_t kx = frame.x + 32 + (index % 4) * (key_width + 8);
+                    const std::size_t ky = frame.y + 198 + (index / 4) * (key_height + 8);
+                    if (in_rect(cx, cy, kx, ky, key_width, key_height)) {
+                        character = keys[index][0] == '=' ? '\n' : keys[index][0];
+                        break;
+                    }
+                }
+            }
+        } else {
+            character = input::scancode_to_ascii(code);
+        }
         if (!character) continue;
         if (*character == '\n') {
             has_result = evaluate(expression, result, sizeof(result));
@@ -290,7 +347,7 @@ void draw_notes() {
     }
     bool saved = false;
     while (true) {
-        AppFrame frame = draw_frame("NOTES", "TYPE A NOTE; ESC SAVES TO NOTE.TXT");
+        AppFrame frame = draw_frame("NOTES", "TYPE A NOTE - SAVE OR ESC WRITES NOTE.TXT");
         surface::fill_pixel_rect(frame.x + 28, frame.y + 112, frame.width - 56,
                                  frame.height - 164, {250, 249, 239});
 
@@ -316,11 +373,15 @@ void draw_notes() {
         }
         if (saved) surface::draw_text(frame.x + 46, frame.y + frame.height - 55,
                                      "SAVED TO NOTE.TXT - PRESS A KEY", TEAL, 1);
+        else draw_button(frame.x + frame.width - 110, frame.y + frame.height - 46, 80, "SAVE");
         surface::present();
 
         std::uint8_t code = input::read_scancode();
         if (saved) return;
-        if (code == 0x01 || is_close_click(frame, code)) {
+        const bool save_clicked = code == input::SC_MOUSE_CLICK &&
+            in_rect(input::last_click_x(), input::last_click_y(),
+                    frame.x + frame.width - 110, frame.y + frame.height - 46, 80, 26);
+        if (code == 0x01 || is_close_click(frame, code) || save_clicked) {
             note[length] = '\0';
             FS::create_file("/home/Documents/note.txt", note);
             saved = true;
@@ -356,7 +417,7 @@ void draw_snake() {
     snake[1] = {columns / 2 - 1, rows / 2};
     snake[2] = {columns / 2 - 2, rows / 2};
 
-    AppFrame frame = draw_frame("SNAKE", "W A S D MOVE - R RESTART - ESC EXIT");
+    AppFrame frame = draw_frame("SNAKE", "W A S D OR THE BUTTONS - R RESTART");
     constexpr std::size_t cell = 18;
     constexpr std::size_t board_width = columns * cell;
     constexpr std::size_t board_height = rows * cell;
@@ -364,6 +425,30 @@ void draw_snake() {
     const std::size_t board_y = frame.y + 112;
     const std::size_t score_x = frame.x + 34;
     const std::size_t score_y = frame.y + 390;
+    // On-screen controls: LEFT UP DOWN RIGHT and RESTART along the bottom edge.
+    const std::size_t pad_y = frame.y + frame.height - 56;
+    const std::size_t pad_x = frame.x + frame.width - 28 - (4 * 64 + 4 * 6 + 84);
+    struct PadButton { const char* label; char key; std::size_t width; };
+    const PadButton pad[5] = {{"LEFT", 'a', 64}, {"UP", 'w', 64}, {"DOWN", 's', 64},
+                              {"RIGHT", 'd', 64}, {"RESTART", 'r', 84}};
+    auto draw_pad = [&]() {
+        std::size_t bx = pad_x;
+        for (const PadButton& b : pad) {
+            draw_button(bx, pad_y, b.width, b.label);
+            bx += b.width + 6;
+        }
+    };
+    // Key press or click -> the W/A/S/D/R character the game logic understands.
+    auto snake_char = [&](std::uint8_t c) -> std::optional<char> {
+        if (c != input::SC_MOUSE_CLICK) return input::scancode_to_ascii(c);
+        std::size_t bx = pad_x;
+        for (const PadButton& b : pad) {
+            if (in_rect(input::last_click_x(), input::last_click_y(), bx, pad_y, b.width, 26))
+                return b.key;
+            bx += b.width + 6;
+        }
+        return std::nullopt;
+    };
 
     auto draw_board = [&]() {
         surface::fill_pixel_rect(board_x - 5, board_y - 5, board_width + 10,
@@ -388,6 +473,8 @@ void draw_snake() {
 
     draw_board();
     draw_score();
+    draw_pad();
+    surface::present();
     while (true) {
 
         auto code = wait_for_input(700000);
@@ -395,7 +482,7 @@ void draw_snake() {
 
         if (game_over) {
             if (code) {
-                auto character = input::scancode_to_ascii(*code);
+                auto character = snake_char(*code);
                 if (character && (*character == 'r' || *character == 'R')) {
                     length = 3;
                     snake[0] = {columns / 2, rows / 2};
@@ -415,8 +502,23 @@ void draw_snake() {
         }
 
         if (code) {
-            auto character = input::scancode_to_ascii(*code);
+            auto character = snake_char(*code);
             if (character) {
+                if (*character == 'r' || *character == 'R') {
+                    // restart a running game too (button or key)
+                    length = 3;
+                    snake[0] = {columns / 2, rows / 2};
+                    snake[1] = {columns / 2 - 1, rows / 2};
+                    snake[2] = {columns / 2 - 2, rows / 2};
+                    food = {16, 7};
+                    direction_x = 1;
+                    direction_y = 0;
+                    score = 0;
+                    draw_board();
+                    draw_score();
+                    surface::present();
+                    continue;
+                }
                 if ((*character == 'w' || *character == 'W') && direction_y != 1) {
                     direction_x = 0; direction_y = -1;
                 } else if ((*character == 's' || *character == 'S') && direction_y != -1) {
@@ -510,13 +612,23 @@ void draw_file_manager() {
         if (selected >= first_visible + 8) first_visible = selected - 7;
 
         AppFrame frame = draw_frame("FILES", previewing
-            ? "ESC FILE LIST - ENTER CLOSE PREVIEW" : current_directory);
+            ? "BACK OR ESC RETURNS TO THE LIST" : current_directory);
         surface::fill_pixel_rect(frame.x + 28, frame.y + 112,
                                  frame.width - 56, frame.height - 156,
                                  {250, 249, 239});
+        // Toolbar: UP / OPEN / DEL (or BACK while previewing), right-aligned.
+        const std::size_t bar_x = frame.x + frame.width - 28 - 200;
+        const std::size_t bar_y = frame.y + 74;
+        if (previewing) {
+            draw_button(bar_x + 144, bar_y, 56, "BACK");
+        } else {
+            draw_button(bar_x, bar_y, 56, "UP");
+            draw_button(bar_x + 68, bar_y, 64, "OPEN");
+            draw_button(bar_x + 144, bar_y, 56, "DEL");
+        }
         if (!previewing) {
             surface::draw_text(frame.x + 48, frame.y + 132,
-                               "ENTER OPEN  D DELETE  ESC UP", MUTED, 1);
+                               "CLICK A ROW, THEN OPEN  (KEYS: ENTER D ESC)", MUTED, 1);
             if (status_message != nullptr) {
                 surface::draw_text(frame.x + 48, frame.y + frame.height - 52,
                                    status_message, status_message[0] == 'S' ? CORAL : TEAL, 1);
@@ -558,6 +670,7 @@ void draw_file_manager() {
                 FS::DirectoryEntry entry{};
                 if (!FS::directory_entry(current_directory, entry_index, entry)) continue;
                 const std::size_t row_y = frame.y + 158 + row * 32;
+                fx::add(frame.x + 40, row_y - 4, frame.width - 80, 26);
                 if (entry_index == selected) {
                     surface::fill_pixel_rect(frame.x + 40, row_y - 4,
                                              frame.width - 80, 26, {217, 238, 234});
@@ -581,7 +694,33 @@ void draw_file_manager() {
             first_visible = 0;
             continue;
         }
-        auto character = input::scancode_to_ascii(scancode);
+        std::optional<char> character;
+        if (scancode == input::SC_MOUSE_CLICK) {
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            if (previewing) {
+                if (in_rect(cx, cy, bar_x + 144, bar_y, 56, 26)) character = '\n';
+            } else if (in_rect(cx, cy, bar_x, bar_y, 56, 26)) {
+                character = '\b';
+            } else if (in_rect(cx, cy, bar_x + 68, bar_y, 64, 26)) {
+                character = '\n';
+            } else if (in_rect(cx, cy, bar_x + 144, bar_y, 56, 26)) {
+                character = 'd';
+            } else {
+                // A click on a row selects it; clicking the selected row opens it.
+                const std::size_t shown = count - first_visible < 8 ? count - first_visible : 8;
+                for (std::size_t row = 0; row < shown; ++row) {
+                    const std::size_t row_y = frame.y + 158 + row * 32;
+                    if (in_rect(cx, cy, frame.x + 40, row_y - 4, frame.width - 80, 28)) {
+                        if (first_visible + row == selected) character = '\n';
+                        else selected = first_visible + row;
+                        break;
+                    }
+                }
+            }
+        } else {
+            character = input::scancode_to_ascii(scancode);
+        }
         if (!character) continue;
         if (previewing) {
             if (*character == '\n' || *character == '\b') previewing = false;
@@ -650,33 +789,6 @@ void draw_file_manager() {
 }
 
 
-
-// -- mouse-aware input for the Settings and Wi-Fi screens -------------------
-struct UiEvent {
-    bool is_click;
-    std::uint8_t scancode;
-    int x;
-    int y;
-};
-
-// A clickable button: filled box with a label.
-void draw_button(std::size_t x, std::size_t y, std::size_t w, const char* label) {
-    surface::fill_pixel_rect(x, y, w, 26, {208, 222, 226});
-    surface::fill_pixel_rect(x, y + 24, w, 2, TEAL);
-    surface::draw_text(x + 10, y + 7, label, INK, 1);
-}
-
-// Waits for a key press or a mouse click (the pointer is handled by the input layer).
-UiEvent wait_ui_event() {
-    const std::uint8_t code = input::read_scancode();
-    if (code == input::SC_MOUSE_CLICK) return {true, 0, input::last_click_x(), input::last_click_y()};
-    return {false, code, 0, 0};
-}
-
-bool close_clicked(const AppFrame& frame, const UiEvent& e) {
-    return e.is_click &&
-           in_rect(e.x, e.y, frame.x + frame.width - 46, frame.y + 8, 40, 40);
-}
 
 // -- WI-FI ----------------------------------------------------------------
 // Reached from Settings (key 3) and SYSTEM > WI-FI. The manager lives in
@@ -1030,6 +1142,7 @@ void draw_settings() {
         const std::size_t row_x = frame.x + 32;
         const std::size_t row_w = frame.width - 64;
         const Color row_fill{222, 233, 236};
+        for (std::size_t i = 0; i < 3; ++i) fx::add(row_x, frame.y + 184 + i * 40, row_w, 36);
         surface::fill_pixel_rect(row_x, frame.y + 184, row_w, 36, row_fill);
         surface::fill_pixel_rect(row_x, frame.y + 224, row_w, 36, row_fill);
         surface::fill_pixel_rect(row_x, frame.y + 264, row_w, 36, row_fill);
@@ -1187,8 +1300,23 @@ void draw_terminal() {
     term_app_open = false;
 }
 
+// About box, opened from SYSTEM > ABOUT.
+void draw_about() {
+    while (true) {
+        AppFrame frame = draw_frame("ABOUT", "ZANOP DESKTOP OS");
+        surface::draw_text(frame.x + 40, frame.y + 130, "ZANOP DESKTOP OS", {12, 24, 36}, 2);
+        surface::draw_text(frame.x + 40, frame.y + 170, "BUILD CHICAGO (C++)", MUTED, 1);
+        surface::draw_text(frame.x + 40, frame.y + 196, "SETTINGS HOLDS THE THEME AND WI-FI.", MUTED, 1);
+        surface::present();
+        std::uint8_t code = input::read_scancode();
+        if (code == 0x01 || is_close_click(frame, code)) return;
+    }
+}
+
 void run_graphical_app(const char* name) {
-    if (name[0] == 'c' && name[1] == 'l') draw_clock();
+    if (name[0] == 'w') draw_wifi();
+    else if (name[0] == 'a') draw_about();
+    else if (name[0] == 'c' && name[1] == 'l') draw_clock();
     else if (name[0] == 'c') draw_calculator();
     else if (name[0] == 'n') draw_notes();
     else if (name[0] == 'f') draw_file_manager();
