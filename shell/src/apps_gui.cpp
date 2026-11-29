@@ -237,7 +237,7 @@ void draw_integer(int value, char* output, std::size_t capacity) {
     char reversed[16];
     std::size_t length = 0;
     bool negative = value < 0;
-    unsigned magnitude = negative ? static_cast<unsigned>(-value) : static_cast<unsigned>(value);
+    unsigned magnitude = negative ? 0u - static_cast<unsigned>(value) : static_cast<unsigned>(value);
     do {
         reversed[length++] = static_cast<char>('0' + magnitude % 10);
         magnitude /= 10;
@@ -249,19 +249,22 @@ void draw_integer(int value, char* output, std::size_t capacity) {
 }
 
 bool evaluate(const char* expression, char* result, std::size_t capacity) {
-    int left = 0;
-    int right = 0;
-    char operation = 0;
+    constexpr long long max_value = __INT_MAX__;
+    constexpr long long min_value = -max_value - 1;
+    long long left = 0;
+    long long right = 0;
     std::size_t index = 0;
-    if (expression[index] == '\0') return false;
+    if (expression[index] < '0' || expression[index] > '9') return false;
     while (expression[index] >= '0' && expression[index] <= '9') {
         left = left * 10 + expression[index++] - '0';
+        if (left > max_value) return false;
     }
-    operation = expression[index++];
+    const char operation = expression[index++];
     if (operation != '+' && operation != '-' && operation != '*' && operation != '/') return false;
-    if (expression[index] == '\0') return false;
+    if (expression[index] < '0' || expression[index] > '9') return false;
     while (expression[index] >= '0' && expression[index] <= '9') {
         right = right * 10 + expression[index++] - '0';
+        if (right > max_value) return false;
     }
     if (expression[index] != '\0') return false;
     if (operation == '+') left += right;
@@ -271,7 +274,8 @@ bool evaluate(const char* expression, char* result, std::size_t capacity) {
         if (right == 0) return false;
         left /= right;
     }
-    draw_integer(left, result, capacity);
+    if (left < min_value || left > max_value) return false;
+    draw_integer(static_cast<int>(left), result, capacity);
     return true;
 }
 
@@ -282,17 +286,22 @@ void draw_calculator() {
     clear_text(result, sizeof(result));
     bool has_result = false;
     const char* keys[] = {"7", "8", "9", "/", "4", "5", "6", "*",
-                          "1", "2", "3", "-", "0", ".", "=", "+"};
+                          "1", "2", "3", "-", "0", "", "=", "+"};
     while (true) {
         AppFrame frame = draw_frame("CALCULATOR", "CLICK THE KEYS OR TYPE, THEN ENTER");
         const std::size_t tool_x = frame.x + frame.width - 32 - 56;
         draw_button(tool_x - 64, frame.y + 70, 56, "CLR");
         draw_button(tool_x, frame.y + 70, 56, "DEL");
         surface::fill_pixel_rect(frame.x + 32, frame.y + 112, frame.width - 64, 62, {218, 231, 233});
-        surface::draw_text(frame.x + 50, frame.y + 132,
-                           expression[0] ? expression : "0", INK, 2);
+        const std::size_t columns = frame.width > 100
+            ? (frame.width - 100) / surface::text_advance(1) : 1;
+        const std::size_t length = text_length(expression);
+        const std::size_t offset = length > columns ? length - columns : 0;
+        surface::draw_text(frame.x + 50, frame.y + 122,
+                           expression[0] ? expression + offset : "0", INK, 1);
         if (has_result) {
-            surface::draw_text(frame.x + frame.width - 150, frame.y + 135, result, TEAL, 2);
+            surface::draw_text(frame.x + 50, frame.y + 142, result,
+                               result[0] == 'E' ? Color{145, 28, 28} : INK, 1);
         }
 
         const std::size_t key_width = (frame.width - 96) / 4;
@@ -338,7 +347,7 @@ void draw_calculator() {
         if (*character == '\n') {
             has_result = evaluate(expression, result, sizeof(result));
             if (!has_result) {
-                const char* error = "INVALID OR UNDEFINED";
+                const char* error = "ERROR";
                 for (std::size_t i = 0; error[i] != '\0'; ++i) result[i] = error[i];
                 result[text_length(error)] = '\0';
                 has_result = true;
