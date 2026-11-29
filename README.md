@@ -6,18 +6,18 @@ launcher, windows, and built-in apps all render as pixels.
 
 ## Desktop and Apps
 
-  to return or close.
-  in-memory filesystem when you press Esc.
+- Calculator accepts integer expressions using the keyboard or on-screen keys.
+- Notes saves to the filesystem when you press Esc.
 - Files lists stored files and previews readable text files; use `J`/`K`
   or `W`/`S` to select and Enter to preview.
 - Settings switches the desktop background between Ocean and Ember for
   the current session.
-  restart, and Esc to return.
+- Terminal runs ECMXS commands in a graphical window; type `hlp` for available commands.
 
 ## Fonts
 Four real TTFs are embedded for graphics mode. **Space Mono** is the default
 font throughout the desktop, apps and graphical installer. **Ubuntu Mono** is
-reserved for a future Terminal; Ubuntu and Wobblydoodle remain alternate faces.
+available as a terminal font; Ubuntu and Wobblydoodle remain alternate faces.
 The fonts in `assets/fonts/` are rasterized into baseline-aligned 8x12 bitmaps
 with fixed character spacing. The taller glyphs and preserved thin strokes
 improve readability at the UI's existing explicit text scales.
@@ -39,8 +39,6 @@ text-mode boot and installer path.
 
 ## Build
 - Barks Lite requires 250 MB of RAM and 590 MB of storage. Barks Maximum requires 1 GB of RAM and 1.7 GB of storage.
-- A terminal or command shell is not included yet.
-```
 
 Create a bootable ISO with:
 
