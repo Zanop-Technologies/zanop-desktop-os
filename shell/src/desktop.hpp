@@ -19,10 +19,14 @@ struct DesktopTile {
 const std::uint8_t* app_icon(const char* app);
 const char* app_name(const char* app);
 
-// Rebuilt whenever the installed state changes; see desktop.cpp.
+// Visible pinned tiles, shared by painting and hit detection.
 const DesktopTile* desktop_tiles(std::size_t& count);
-// Every app reachable from the desktop grid, in tile order.
+// All available apps, independent of the pinned tiles.
 const char* const* desktop_apps(std::size_t& count);
+
+enum class PinResult { Saved, SessionOnly, Failed };
+bool app_pinned(const char* app);
+PinResult toggle_desktop_pin(const char* app);
 
 // Installed-state handling for the install shortcut (see desktop.cpp).
 void detect_installation();

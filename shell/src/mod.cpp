@@ -82,6 +82,21 @@ void launch_app(const char* app, bool& menu_open, compositor::Window& menu) {
 
 // Runs one drop-down item: a theme switch, or an app / screen to open.
 void run_action(const char* action, bool& menu_open, compositor::Window& menu) {
+    if (g_dropdown == menubar::PINS) {
+        const PinResult result = toggle_desktop_pin(action);
+        if (result == PinResult::Failed) menubar::pin_status = "SAVE FAILED";
+        else if (result == PinResult::SessionOnly)
+            menubar::pin_status = app_pinned(action) ? "PINNED (SESSION ONLY)" : "UNPINNED (SESSION ONLY)";
+        else menubar::pin_status = app_pinned(action) ? "APP PINNED" : "APP UNPINNED";
+        redraw(menu_open, &menu);
+        return;
+    }
+    if (menubar::same(action, "desktop-pins")) {
+        g_dropdown = menubar::PINS;
+        menubar::pin_status = "CLICK TO TOGGLE";
+        redraw_opening(menu_open, &menu);
+        return;
+    }
     g_dropdown = menubar::NONE;
     if (menubar::same(action, "theme-ocean")) { set_warm_theme(false); redraw(menu_open, &menu); }
     else if (menubar::same(action, "theme-ember")) { set_warm_theme(true); redraw(menu_open, &menu); }
@@ -181,7 +196,8 @@ void run() {
                     redraw_opening(menu_open, &menu);
                 } else if (label != menubar::NONE) {
                     // Clicking the open label again closes it.
-                    g_dropdown = (g_dropdown == label) ? menubar::NONE : label;
+                    g_dropdown = (g_dropdown == label || (g_dropdown == menubar::PINS && label == menubar::VIEW))
+                        ? menubar::NONE : label;
                     menu_open = false;
                     redraw_opening(menu_open, &menu);
                 } else if (g_dropdown != menubar::NONE) {
@@ -220,6 +236,7 @@ void run() {
             if (sc == SC_T_MAKE && ctrl_down && alt_down) {
                 // Ctrl+Alt+T: open the Terminal app (same entry point the
                 // desktop tile and Start menu use).
+                g_dropdown = menubar::NONE;
                 launch_app("terminal", menu_open, menu);
                 continue;
             }
@@ -230,6 +247,7 @@ void run() {
                 redraw(menu_open, &menu);
             }
             if (sc == SC_S && !menu_open) {
+                g_dropdown = menubar::NONE;
                 menu = make_start_menu();
                 menu_open = true;
                 redraw_opening(menu_open, &menu);

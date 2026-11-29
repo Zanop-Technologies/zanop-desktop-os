@@ -18,6 +18,8 @@ constexpr int FILE = 0;
 constexpr int VIEW = 1;
 constexpr int APPS = 2;
 constexpr int SYSTEM = 3;
+constexpr int PINS = 4;
+inline const char* pin_status = "CLICK TO TOGGLE";
 
 constexpr std::size_t BAR_HEIGHT = 42;
 constexpr std::size_t ITEM_HEIGHT = 26;
@@ -31,7 +33,7 @@ struct Item {
 };
 
 inline std::size_t label_offset(int menu) {            // characters from LABEL_X
-    switch (menu) { case VIEW: return 7; case APPS: return 14; case SYSTEM: return 21; default: return 0; }
+    switch (menu) { case PINS: case VIEW: return 7; case APPS: return 14; case SYSTEM: return 21; default: return 0; }
 }
 inline std::size_t label_length(int menu) { return menu == SYSTEM ? 6 : 4; }
 inline std::size_t menu_x(int menu) { return LABEL_X + label_offset(menu) * CHAR_WIDTH - 8; }
@@ -65,7 +67,24 @@ inline std::size_t items(int menu, Item* out) {
     case VIEW:
         out[n++] = {warm_theme_enabled() ? "  OCEAN THEME" : "> OCEAN THEME", "theme-ocean"};
         out[n++] = {warm_theme_enabled() ? "> EMBER THEME" : "  EMBER THEME", "theme-ember"};
+        out[n++] = {"DESKTOP PINS >", "desktop-pins"};
         break;
+    case PINS: {
+        static char labels[8][32];
+        std::size_t count = 0;
+        const char* const* apps = desktop_apps(count);
+        for (std::size_t i = 0; i < count && i < 8; ++i) {
+            char* dest = labels[i];
+            const char* prefix = app_pinned(apps[i]) ? "[X] " : "[ ] ";
+            while (*prefix) *dest++ = *prefix++;
+            const char* name = app_label(apps[i]);
+            while (*name && dest < labels[i] + sizeof(labels[i]) - 1) *dest++ = *name++;
+            *dest = '\0';
+            out[n++] = {labels[i], apps[i]};
+        }
+        out[n++] = {pin_status, nullptr};
+        break;
+    }
     case APPS: {
         std::size_t count = 0;
         const char* const* apps = desktop_apps(count);
@@ -102,7 +121,7 @@ inline int item_at(int menu, int x, int y) {
     if (x < left || x >= left + static_cast<int>(MENU_WIDTH)) return -1;
     if (y < top) return -1;
     const int index = (y - top) / static_cast<int>(ITEM_HEIGHT);
-    return index < static_cast<int>(n) ? index : -1;
+    return index < static_cast<int>(n) && list[index].action ? index : -1;
 }
 
 inline void draw(int menu) {
@@ -116,7 +135,7 @@ inline void draw(int menu) {
     surface::fill_pixel_rect(x, y, MENU_WIDTH, height, {83, 220, 206});            // border
     surface::fill_pixel_rect(x + 2, y + 2, MENU_WIDTH - 4, height - 4, {12, 24, 36});
     for (std::size_t i = 0; i < n; ++i)
-        fx::add(x, y + 4 + i * ITEM_HEIGHT, MENU_WIDTH, ITEM_HEIGHT);
+        if (list[i].action) fx::add(x, y + 4 + i * ITEM_HEIGHT, MENU_WIDTH, ITEM_HEIGHT);
     for (std::size_t i = 0; i < n; ++i)
         surface::draw_text(x + 16, y + 4 + i * ITEM_HEIGHT + 9, list[i].label, {238, 245, 248}, 1);
 }
