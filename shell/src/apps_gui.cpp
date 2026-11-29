@@ -97,7 +97,7 @@ bool in_rect(int px, int py, std::size_t x, std::size_t y, std::size_t w, std::s
            py >= static_cast<int>(y) && py < static_cast<int>(y + h);
 }
 
-AppFrame draw_frame(const char* title, const char* subtitle) {
+AppFrame draw_frame(const char* title, const char* subtitle, bool dark_theme = false) {
     const std::size_t screen_width = surface::pixel_width();
     const std::size_t screen_height = surface::pixel_height();
     const std::size_t width = screen_width > 700 ? 640
@@ -109,14 +109,14 @@ AppFrame draw_frame(const char* title, const char* subtitle) {
     fx::add(frame.x + frame.width - 46, frame.y + 8, 40, 40);   // close square
 
     surface::fill_pixel_rect(frame.x + 9, frame.y + 10, frame.width, frame.height, {7, 16, 25});
-    surface::fill_pixel_rect(frame.x, frame.y, frame.width, frame.height, PANEL);
+    surface::fill_pixel_rect(frame.x, frame.y, frame.width, frame.height, dark_theme ? DARK : PANEL);
     surface::fill_pixel_rect(frame.x, frame.y, frame.width, 58, DARK);
     surface::fill_pixel_rect(frame.x, frame.y + 56, frame.width, 2, TEAL);
     surface::draw_text(frame.x + 24, frame.y + 18, title, {238, 245, 248}, 2);
-    surface::draw_text(frame.x + 24, frame.y + 76, subtitle, MUTED, 1);
+    surface::draw_text(frame.x + 24, frame.y + 76, subtitle, dark_theme ? Color{172, 188, 198} : MUTED, 1);
     surface::fill_pixel_rect(frame.x + frame.width - 36, frame.y + 20, 14, 14, CORAL);
     surface::draw_text(frame.x + 24, frame.y + frame.height - 25,
-                       "ESC BACK", MUTED, 1);
+                       "ESC BACK", dark_theme ? Color{172, 188, 198} : MUTED, 1);
     // Every app builds its whole frame through draw_frame(), so flipping
     // here is the single point that makes each app visible. Without it the
     // apps drew into the back buffer and the user saw nothing at all.
@@ -1202,7 +1202,7 @@ void term_push_line(const char* text) {
     const char* start = text;
     while (*start) {
         const char* end = start;
-        while (*end && *end != '\n') ++end;
+        while (*end && *end != '\n' && static_cast<std::size_t>(end - start) < TERM_COLS - 1) ++end;
         char row[TERM_COLS];
         std::size_t n = 0;
         for (const char* p = start; p != end && n + 1 < TERM_COLS; ++p) row[n++] = *p;
@@ -1222,38 +1222,71 @@ void term_clear() {
 }
 void term_draw(const AppFrame& frame, const char* input_text,
                const char* prompt) {
-    for (std::size_t r = 0; r < TERM_LINES; ++r) {
-        const std::size_t row = (term_head + TERM_LINES - term_used + r) % TERM_LINES;
-        surface::fill_pixel_rect(frame.x + 20, frame.y + 100 + r * 20,
-                                 frame.width - 40, 18, PANEL);
-        if (r < term_used) {
-            surface::draw_text(frame.x + 20, frame.y + 100 + r * 20,
-                               term_lines[row], INK, 1);
+    if (frame.width <= 48 || frame.height <= 100) return;
+    const Color background{0, 0, 0};
+    const Color foreground{245, 245, 245};
+    const Color green{125, 210, 0};
+    const auto font = surface::Font::Terminal;
+    const std::size_t columns = (frame.width - 48) / surface::text_advance(1);
+    const std::size_t rows = (frame.height - 100) / 16;
+    if (!rows || !columns) return;
+    surface::fill_pixel_rect(frame.x + 8, frame.y + 60,
+                             frame.width - 16, frame.height - 68, background);
+    std::size_t total = 0;
+    for (std::size_t r = 0; r < term_used; ++r) {
+        const auto row = (term_head + TERM_LINES - term_used + r) % TERM_LINES;
+        const auto len = text_length(term_lines[row]);
+        total += len ? (len + columns - 1) / columns : 1;
+    }
+    const std::size_t skip = total >= rows ? total - rows + 1 : 0;
+    std::size_t seen = 0, y = frame.y + 76;
+    for (std::size_t r = 0; r < term_used; ++r) {
+        const auto row = (term_head + TERM_LINES - term_used + r) % TERM_LINES;
+        const auto len = text_length(term_lines[row]);
+        for (std::size_t offset = 0; offset < len || offset == 0; offset += columns) {
+            if (seen++ < skip) continue;
+            char line[TERM_COLS] = {};
+            for (std::size_t i = 0; i < columns && offset + i < len; ++i)
+                line[i] = term_lines[row][offset + i];
+            surface::draw_text(frame.x + 24, y, line, foreground, 1, font);
+            y += 16;
         }
     }
-    surface::fill_pixel_rect(frame.x + 16, frame.y + frame.height - 66,
-                             frame.width - 32, 34, DARK);
-    surface::draw_text(frame.x + 24, frame.y + frame.height - 56, prompt, TEAL, 1);
-    surface::draw_text(frame.x + 24 + surface::text_advance(1) * text_length(prompt),
-                       frame.y + frame.height - 56, input_text, {238, 245, 248}, 1);
+    const auto prompt_len = text_length(prompt);
+    const auto input_len = text_length(input_text);
+    if (prompt_len < columns) {
+        surface::draw_text(frame.x + 24, y, prompt, green, 1, font);
+        const auto room = columns - prompt_len;
+        const auto offset = input_len >= room ? input_len - room + 1 : 0;
+        const auto x = frame.x + 24 + prompt_len * surface::text_advance(1);
+        surface::draw_text(x, y, input_text + offset, foreground, 1, font);
+        surface::draw_text(x + (input_len - offset) * surface::text_advance(1),
+                           y, "_", foreground, 1, font);
+    } else {
+        surface::draw_text(frame.x + 24, y, prompt + prompt_len - columns, green, 1, font);
+    }
     surface::present();
 }
 void draw_terminal() {
     term_app_open = true;
-    AppFrame frame = draw_frame("TERMINAL", "ECMXS - TYPE HLP FOR COMMANDS");
+    AppFrame frame = draw_frame("TERMINAL", "ECMXS - TYPE HLP FOR COMMANDS", true);
     term_clear();
-    term_push_line("Zanop ECMXS terminal (type hlp)");
+    term_push_line("Welcome to the Zanop Terminal");
+    term_push_line("Zanop ECMXS does not come with any liability of any kind.");
+    term_push_line("All guides are in the wiki of our GitHub Organization at");
+    term_push_line("https://github.com/Zanop-Technologies/discussions/wiki");
+    term_push_line("ECMXS is still experimental and may receive changes over time.");
     legacy_shell::init();
     legacy_shell::set_emit(term_push_line);
 
     char input_text[TERM_COLS] = {};
     std::size_t input_len = 0;
-    char prompt[16];
+    char prompt[40];
     auto make_prompt = [&]() {
         std::size_t p = 0;
         const char* name = legacy_shell::computer_name();
         while (*name && p < sizeof(prompt) - 1) prompt[p++] = *name++;
-        const char* mid = "@shell~$ ";
+        const char* mid = "@zanop~$ ";
         for (std::size_t i = 0; mid[i] && p < sizeof(prompt) - 1; ++i) prompt[p++] = mid[i];
         prompt[p] = '\0';
     };
