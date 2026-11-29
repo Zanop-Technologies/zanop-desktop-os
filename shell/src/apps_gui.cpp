@@ -175,21 +175,26 @@ bool close_clicked(const AppFrame& frame, const UiEvent& e) {
            in_rect(e.x, e.y, frame.x + frame.width - 46, frame.y + 8, 40, 40);
 }
 
+int clock_offset_minutes = 0;
+
 void draw_clock() {
     constexpr Color ORANGE{246, 166, 105};
     // Chrome is static, so paint it once. The poll loop below runs hundreds of
     // times a second; rebuilding the whole window every one of those is what
     // made the clock feel slow and stuttery.
-    AppFrame frame = draw_frame("CLOCK", "LOCAL HARDWARE TIME");
+    AppFrame frame = draw_frame("CLOCK", "RTC TIME WITH CONFIGURABLE UTC OFFSET");
     surface::fill_pixel_rect(frame.x + 80, frame.y + 350, frame.width - 160, 2,
                              {207, 220, 223});
     surface::draw_text(frame.x + 90, frame.y + 370,
-                       "TIME READ FROM CMOS REAL TIME CLOCK", INK, 1);
+                       "USE + / - TO CHANGE OFFSET BY 15 MINUTES", INK, 1);
     surface::present();
     std::uint8_t previous_second = 0xFF;
     while (true) {
-        const std::uint8_t hour = bcd_to_binary(read_rtc(0x04));
-        const std::uint8_t minute = bcd_to_binary(read_rtc(0x02));
+        const int rtc_hour = bcd_to_binary(read_rtc(0x04));
+        const int rtc_minute = bcd_to_binary(read_rtc(0x02));
+        const int adjusted = (rtc_hour * 60 + rtc_minute + clock_offset_minutes + 1440) % 1440;
+        const int hour = adjusted / 60;
+        const int minute = adjusted % 60;
         const std::uint8_t second = bcd_to_binary(read_rtc(0x00));
         if (second != previous_second) {
             char time[9] = {
@@ -200,13 +205,31 @@ void draw_clock() {
             surface::fill_pixel_rect(frame.x + 32, frame.y + 176,
                                      frame.width - 64, 92, PANEL);
             surface::draw_text(frame.x + 32, frame.y + 190, time, ORANGE, 12);
+            const int magnitude = clock_offset_minutes < 0 ? -clock_offset_minutes : clock_offset_minutes;
+            char offset[] = "UTC+00:00";
+            offset[3] = clock_offset_minutes < 0 ? '-' : '+';
+            offset[4] = '0' + magnitude / 60 / 10;
+            offset[5] = '0' + magnitude / 60 % 10;
+            offset[7] = '0' + magnitude % 60 / 10;
+            offset[8] = '0' + magnitude % 60 % 10;
+            surface::fill_pixel_rect(frame.x + 32, frame.y + 280, frame.width - 64, 24, PANEL);
+            surface::draw_text(frame.x + 32, frame.y + 280, offset, INK, 1);
             previous_second = second;
             surface::present();
         }
 
         auto code = wait_for_input(300000);
         if (code && (*code == 0x01 || is_close_click(frame, *code))) return;
-        if (code) input::scancode_to_ascii(*code);
+        if (code) {
+            auto key = input::scancode_to_ascii(*code);
+            if (key && (*key == '+' || *key == '=') && clock_offset_minutes < 840) {
+                clock_offset_minutes += 15;
+                previous_second = 0xFF;
+            } else if (key && *key == '-' && clock_offset_minutes > -720) {
+                clock_offset_minutes -= 15;
+                previous_second = 0xFF;
+            }
+        }
     }
 }
 
