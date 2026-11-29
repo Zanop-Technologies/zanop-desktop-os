@@ -149,6 +149,12 @@ void run() {
 
     bool menu_open = false;
     compositor::Window menu = make_start_menu(); // constructed once, reused
+    if (surface::graphics_available() && install_shortcut_available()) {
+        launch_app("setup", menu_open, menu);
+        detect_installation();
+        menu = make_start_menu();
+        redraw(menu_open, &menu);
+    }
     bool ctrl_down = false;
     bool alt_down = false;
 
