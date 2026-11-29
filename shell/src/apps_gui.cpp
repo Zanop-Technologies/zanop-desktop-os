@@ -4,6 +4,7 @@
 #include "legacy_shell.hpp"
 #include "pointer.hpp"
 #include "fx.hpp"
+#include "scrollbar.hpp"
 #include "wifi.hpp"
 #include "../../compositor/src/surface.hpp"
 #include "../../input/src/input.hpp"
@@ -622,6 +623,8 @@ void draw_snake() {
     }
 }
 
+constexpr std::size_t SB_HEIGHT = 232; // Files scrollbar height in pixels
+
 void draw_file_manager() {
     std::size_t selected = 0;
     std::size_t first_visible = 0;
@@ -696,6 +699,27 @@ void draw_file_manager() {
             surface::draw_text(frame.x + 48, frame.y + 144,
                                "EMPTY FOLDER", MUTED, 1);
         } else {
+            if (count > 8) {
+                // Scrollbar: arrow button at each end, a track with a thumb.
+                const std::size_t sb_x = frame.x + frame.width - 60;
+                const std::size_t sb_y = frame.y + 154;
+                const std::size_t track_y = sb_y + 22;
+                const std::size_t track_h = SB_HEIGHT - 44;
+                surface::fill_pixel_rect(sb_x, track_y, 20, track_h, {226, 224, 212});
+                const std::size_t thumb_h = scrollbar::thumb_height(track_h, count, 8);
+                const std::size_t thumb_y = track_y +
+                    scrollbar::thumb_offset(track_h, count, 8, first_visible);
+                surface::fill_pixel_rect(sb_x + 2, thumb_y, 16, thumb_h, {83, 160, 150});
+                draw_button(sb_x, sb_y, 20, "");
+                draw_button(sb_x, sb_y + SB_HEIGHT - 20, 20, "");
+                // Little triangles: the bitmap font has no arrow glyphs.
+                for (std::size_t i = 0; i < 4; ++i) {
+                    surface::fill_pixel_rect(sb_x + 9 - i, sb_y + 6 + i, 2 + 2 * i, 1, INK);
+                    surface::fill_pixel_rect(sb_x + 9 - i, sb_y + SB_HEIGHT - 7 - i, 2 + 2 * i, 1, INK);
+                }
+                fx::add(sb_x, sb_y, 20, 20);
+                fx::add(sb_x, sb_y + SB_HEIGHT - 20, 20, 20);
+            }
             const std::size_t visible_count = count - first_visible < 8
                 ? count - first_visible : 8;
             for (std::size_t row = 0; row < visible_count; ++row) {
@@ -703,14 +727,14 @@ void draw_file_manager() {
                 FS::DirectoryEntry entry{};
                 if (!FS::directory_entry(current_directory, entry_index, entry)) continue;
                 const std::size_t row_y = frame.y + 158 + row * 32;
-                fx::add(frame.x + 40, row_y - 4, frame.width - 80, 26);
+                fx::add(frame.x + 40, row_y - 4, frame.width - (count > 8 ? 108 : 80), 26);
                 if (entry_index == selected) {
                     surface::fill_pixel_rect(frame.x + 40, row_y - 4,
-                                             frame.width - 80, 26, {217, 238, 234});
+                                             frame.width - (count > 8 ? 108 : 80), 26, {217, 238, 234});
                 }
                 surface::draw_text(frame.x + 54, row_y, entry.name,
                                    entry_index == selected ? INK : MUTED, 1);
-                surface::draw_text(frame.x + frame.width - 136, row_y,
+                surface::draw_text(frame.x + frame.width - (count > 8 ? 164 : 136), row_y,
                                    entry.is_directory ? "FOLDER" : "FILE",
                                    entry.is_directory ? TEAL : MUTED, 1);
             }
@@ -761,12 +785,26 @@ void draw_file_manager() {
                 character = '\n';
             } else if (in_rect(cx, cy, bar_x + 144, bar_y, 56, 26)) {
                 character = 'd';
+            } else if (count > 8 && in_rect(cx, cy, frame.x + frame.width - 60, frame.y + 154, 20, SB_HEIGHT)) {
+                // Scrollbar: scrolls the window, then keeps the selection inside it.
+                const std::size_t sb_y = frame.y + 154;
+                const std::size_t last = scrollbar::max_first(count, 8);
+                if (cy < static_cast<int>(sb_y + 22)) {
+                    if (first_visible > 0) --first_visible;
+                } else if (cy >= static_cast<int>(sb_y + SB_HEIGHT - 22)) {
+                    if (first_visible < last) ++first_visible;
+                } else {
+                    first_visible = scrollbar::first_for_click(
+                        SB_HEIGHT - 44, count, 8, static_cast<std::size_t>(cy) - (sb_y + 22));
+                }
+                if (selected < first_visible) selected = first_visible;
+                if (selected >= first_visible + 8) selected = first_visible + 7;
             } else {
                 // A click on a row selects it; clicking the selected row opens it.
                 const std::size_t shown = count - first_visible < 8 ? count - first_visible : 8;
                 for (std::size_t row = 0; row < shown; ++row) {
                     const std::size_t row_y = frame.y + 158 + row * 32;
-                    if (in_rect(cx, cy, frame.x + 40, row_y - 4, frame.width - 80, 28)) {
+                    if (in_rect(cx, cy, frame.x + 40, row_y - 4, frame.width - (count > 8 ? 108 : 80), 28)) {
                         if (first_visible + row == selected) character = '\n';
                         else selected = first_visible + row;
                         break;
