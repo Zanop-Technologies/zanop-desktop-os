@@ -97,7 +97,7 @@ bool in_rect(int px, int py, std::size_t x, std::size_t y, std::size_t w, std::s
            py >= static_cast<int>(y) && py < static_cast<int>(y + h);
 }
 
-AppFrame draw_frame(const char* title, const char* subtitle) {
+AppFrame draw_frame(const char* title, const char* subtitle, bool dark_theme = false) {
     const std::size_t screen_width = surface::pixel_width();
     const std::size_t screen_height = surface::pixel_height();
     const std::size_t width = screen_width > 700 ? 640
@@ -109,14 +109,14 @@ AppFrame draw_frame(const char* title, const char* subtitle) {
     fx::add(frame.x + frame.width - 46, frame.y + 8, 40, 40);   // close square
 
     surface::fill_pixel_rect(frame.x + 9, frame.y + 10, frame.width, frame.height, {7, 16, 25});
-    surface::fill_pixel_rect(frame.x, frame.y, frame.width, frame.height, PANEL);
+    surface::fill_pixel_rect(frame.x, frame.y, frame.width, frame.height, dark_theme ? DARK : PANEL);
     surface::fill_pixel_rect(frame.x, frame.y, frame.width, 58, DARK);
     surface::fill_pixel_rect(frame.x, frame.y + 56, frame.width, 2, TEAL);
     surface::draw_text(frame.x + 24, frame.y + 18, title, {238, 245, 248}, 2);
-    surface::draw_text(frame.x + 24, frame.y + 76, subtitle, MUTED, 1);
+    surface::draw_text(frame.x + 24, frame.y + 76, subtitle, dark_theme ? Color{172, 188, 198} : MUTED, 1);
     surface::fill_pixel_rect(frame.x + frame.width - 36, frame.y + 20, 14, 14, CORAL);
     surface::draw_text(frame.x + 24, frame.y + frame.height - 25,
-                       "ESC BACK", MUTED, 1);
+                       "ESC BACK", dark_theme ? Color{172, 188, 198} : MUTED, 1);
     // Every app builds its whole frame through draw_frame(), so flipping
     // here is the single point that makes each app visible. Without it the
     // apps drew into the back buffer and the user saw nothing at all.
@@ -1222,25 +1222,40 @@ void term_clear() {
 }
 void term_draw(const AppFrame& frame, const char* input_text,
                const char* prompt) {
-    for (std::size_t r = 0; r < TERM_LINES; ++r) {
-        const std::size_t row = (term_head + TERM_LINES - term_used + r) % TERM_LINES;
-        surface::fill_pixel_rect(frame.x + 20, frame.y + 100 + r * 20,
-                                 frame.width - 40, 18, PANEL);
-        if (r < term_used) {
-            surface::draw_text(frame.x + 20, frame.y + 100 + r * 20,
-                               term_lines[row], INK, 1);
-        }
+    if (frame.width <= 48 || frame.height <= 168) return;
+    const Color background{16, 22, 28};
+    const Color foreground{230, 237, 242};
+    const auto font = surface::Font::Terminal;
+    const std::size_t available_rows = (frame.height - 168) / 20;
+    const std::size_t rows = available_rows < TERM_LINES ? available_rows : TERM_LINES;
+    const std::size_t visible = term_used < rows ? term_used : rows;
+    const std::size_t columns = (frame.width - 48) / surface::text_advance(1);
+    surface::fill_pixel_rect(frame.x + 16, frame.y + 100,
+                             frame.width - 32, frame.height - 168, background);
+    for (std::size_t r = 0; r < visible; ++r) {
+        const std::size_t row = (term_head + TERM_LINES - visible + r) % TERM_LINES;
+        char line[TERM_COLS] = {};
+        for (std::size_t i = 0; i < columns && i + 1 < TERM_COLS && term_lines[row][i]; ++i)
+            line[i] = term_lines[row][i];
+        surface::draw_text(frame.x + 24, frame.y + 100 + r * 20,
+                           line, foreground, 1, font);
     }
     surface::fill_pixel_rect(frame.x + 16, frame.y + frame.height - 66,
-                             frame.width - 32, 34, DARK);
-    surface::draw_text(frame.x + 24, frame.y + frame.height - 56, prompt, TEAL, 1);
-    surface::draw_text(frame.x + 24 + surface::text_advance(1) * text_length(prompt),
-                       frame.y + frame.height - 56, input_text, {238, 245, 248}, 1);
+                             frame.width - 32, 34, background);
+    char command[TERM_COLS * 2] = {};
+    std::size_t length = 0;
+    for (std::size_t i = 0; prompt[i] && length + 1 < sizeof(command); ++i)
+        command[length++] = prompt[i];
+    for (std::size_t i = 0; input_text[i] && length + 1 < sizeof(command); ++i)
+        command[length++] = input_text[i];
+    const std::size_t offset = length > columns ? length - columns : 0;
+    surface::draw_text(frame.x + 24, frame.y + frame.height - 56,
+                       command + offset, foreground, 1, font);
     surface::present();
 }
 void draw_terminal() {
     term_app_open = true;
-    AppFrame frame = draw_frame("TERMINAL", "ECMXS - TYPE HLP FOR COMMANDS");
+    AppFrame frame = draw_frame("TERMINAL", "ECMXS - TYPE HLP FOR COMMANDS", true);
     term_clear();
     term_push_line("Zanop ECMXS terminal (type hlp)");
     legacy_shell::init();
