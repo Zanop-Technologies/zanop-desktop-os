@@ -53,6 +53,18 @@ void draw_button(int x, int y, int width, const char* label, bool primary) {
     surface::draw_text(x + 16, y + 17, label, primary ? DEEP : WHITE, 1);
 }
 
+// Close button in the top-right corner of every page (except while formatting).
+// It leaves Setup and goes to the desktop, same as "EXIT TO DESKTOP".
+constexpr int CLOSE_SIZE = 28;
+bool close_hit(std::size_t width, int x, int y) {
+    return inside(x, y, static_cast<int>(width) - 52, 2, 44, 44);
+}
+void draw_close_button(std::size_t width) {
+    const int left = static_cast<int>(width) - 44;
+    surface::fill_pixel_rect(left, 9, CLOSE_SIZE, CLOSE_SIZE, RED);
+    surface::draw_text(left + 10, 19, "X", WHITE, 1);
+}
+
 void draw_simple_page(std::size_t width, std::size_t height) {
     surface::fill_pixel_rect(0, 0, width, height, {226, 235, 235});
     surface::fill_pixel_rect(0, 0, width, 46, NAVY);
@@ -339,6 +351,7 @@ void draw_page() {
     } else {
         draw_blocked(width, height);
     }
+    if (page != Page::Formatting) draw_close_button(width);
     draw_cursor();
     // Flip the finished page out in one go -- no half-drawn installer frames,
     // and the long FORMAT progress pass stays flicker-free.
@@ -350,6 +363,10 @@ bool activate_at_cursor(bool& exit_requested) {
     const std::size_t height = surface::pixel_height();
     const int button_y = static_cast<int>(height) - (page == Page::Welcome || page == Page::License ? 94 : 72);
 
+    if (page != Page::Formatting && close_hit(width, cursor_x, cursor_y)) {
+        exit_requested = true;
+        return false;
+    }
     if (page == Page::Welcome) {
         if (cursor_y >= button_y && cursor_x >= static_cast<int>(width) - 180) {
             page = Page::License;
@@ -600,6 +617,7 @@ void run_graphical() {
         bool redraw = false;
         if (auto scancode = input::try_read_scancode()) {
             if (page == Page::Blocked && *scancode == 0x10) return;
+            if (page == Page::Welcome && *scancode == 0x01) return;   // ESC on the first page closes Setup
             if (page == Page::Complete && *scancode == 0x1C) return;
             if (handle_key(*scancode)) redraw = true;
         }
