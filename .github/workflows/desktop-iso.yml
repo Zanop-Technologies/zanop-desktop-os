@@ -1,0 +1,35 @@
+name: Desktop ISO
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: zanop-desktop-os
+      - uses: actions/checkout@v4
+        with:
+          repository: Zanop-Technologies/zanop-kernel
+          path: zanop-kernel
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang nasm binutils grub-pc-bin grub-common xorriso python3-pil python3-cairosvg
+      - name: Build ISO
+        working-directory: zanop-desktop-os
+        run: |
+          make clean
+          make iso USE_GRUB=1 SD_ROOT="$RUNNER_TEMP" BUILD_NUM=1
+          test -s "$RUNNER_TEMP/zanop-os-isos/1.zanop-desktop-os.iso"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zanop-desktop-os
+          path: ${{ runner.temp }}/zanop-os-isos/1.zanop-desktop-os.iso
+          if-no-files-found: error
