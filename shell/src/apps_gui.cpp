@@ -475,6 +475,72 @@ bool notes_prompt_name(const char* title, char* name, std::size_t capacity,
     }
 }
 
+// -- scrollbar shared by the lists (Files, Notes) ---------------------------
+// Lists show 8 rows at a time. The scrollbar sits at the right edge of the
+// list, from the first row down: an arrow button at each end and a track with
+// a thumb between them. See scrollbar.hpp for the arithmetic.
+constexpr std::size_t SB_HEIGHT = 232;
+constexpr std::size_t LIST_ROWS = 8;
+
+std::size_t list_row_width(const AppFrame& frame, std::size_t total) {
+    return frame.width - (total > LIST_ROWS ? 108 : 80);
+}
+
+void draw_list_scrollbar(const AppFrame& frame, std::size_t total, std::size_t first) {
+    if (total <= LIST_ROWS) return;
+    const std::size_t sb_x = frame.x + frame.width - 60;
+    const std::size_t sb_y = frame.y + 154;
+    const std::size_t track_y = sb_y + 22;
+    const std::size_t track_h = SB_HEIGHT - 44;
+    surface::fill_pixel_rect(sb_x, track_y, 20, track_h, {226, 224, 212});
+    const std::size_t thumb_h = scrollbar::thumb_height(track_h, total, LIST_ROWS);
+    const std::size_t thumb_y = track_y + scrollbar::thumb_offset(track_h, total, LIST_ROWS, first);
+    surface::fill_pixel_rect(sb_x + 2, thumb_y, 16, thumb_h, {83, 160, 150});
+    draw_button(sb_x, sb_y, 20, "");
+    draw_button(sb_x, sb_y + SB_HEIGHT - 20, 20, "");
+    // Little triangles: the bitmap font has no arrow glyphs.
+    for (std::size_t i = 0; i < 4; ++i) {
+        surface::fill_pixel_rect(sb_x + 9 - i, sb_y + 6 + i, 2 + 2 * i, 1, INK);
+        surface::fill_pixel_rect(sb_x + 9 - i, sb_y + SB_HEIGHT - 7 - i, 2 + 2 * i, 1, INK);
+    }
+    fx::add(sb_x, sb_y, 20, 20);
+    fx::add(sb_x, sb_y + SB_HEIGHT - 20, 20, 20);
+}
+
+// Keeps the selection inside the rows that are showing.
+void keep_selection_visible(std::size_t first, std::size_t& selected) {
+    if (selected < first) selected = first;
+    if (selected >= first + LIST_ROWS) selected = first + LIST_ROWS - 1;
+}
+
+// A click at (cx, cy): if it hit the scrollbar, scrolls and returns true.
+bool list_scrollbar_click(const AppFrame& frame, int cx, int cy, std::size_t total,
+                          std::size_t& first, std::size_t& selected) {
+    if (total <= LIST_ROWS || !in_rect(cx, cy, frame.x + frame.width - 60, frame.y + 154, 20, SB_HEIGHT))
+        return false;
+    const std::size_t sb_y = frame.y + 154;
+    const std::size_t last = scrollbar::max_first(total, LIST_ROWS);
+    if (cy < static_cast<int>(sb_y + 22)) {
+        if (first > 0) --first;
+    } else if (cy >= static_cast<int>(sb_y + SB_HEIGHT - 22)) {
+        if (first < last) ++first;
+    } else {
+        first = scrollbar::first_for_click(SB_HEIGHT - 44, total, LIST_ROWS,
+                                           static_cast<std::size_t>(cy) - (sb_y + 22));
+    }
+    keep_selection_visible(first, selected);
+    return true;
+}
+
+// One notch of the mouse wheel: three rows.
+void list_wheel(std::uint8_t code, std::size_t total, std::size_t& first, std::size_t& selected) {
+    if (total <= LIST_ROWS) return;
+    const std::size_t last = scrollbar::max_first(total, LIST_ROWS);
+    if (code == input::SC_WHEEL_UP) first = first > 3 ? first - 3 : 0;
+    else first = first + 3 > last ? last : first + 3;
+    keep_selection_visible(first, selected);
+}
+
 // Edits one note. Returns the status text to show on the list ("" for none).
 const char* notes_edit(const char* file_name, bool is_new) {
     char path[48];
@@ -592,12 +658,13 @@ void draw_notes() {
                                "NO NOTES YET - PRESS N TO MAKE ONE", MUTED, 1);
         }
         const std::size_t visible = list.count - first_visible < 8 ? list.count - first_visible : 8;
+        draw_list_scrollbar(frame, list.count, first_visible);
         for (std::size_t row = 0; row < visible; ++row) {
             const std::size_t index = first_visible + row;
             const std::size_t row_y = frame.y + 158 + row * 32;
-            fx::add(frame.x + 40, row_y - 4, frame.width - 80, 26);
+            fx::add(frame.x + 40, row_y - 4, list_row_width(frame, list.count), 26);
             if (index == selected) {
-                surface::fill_pixel_rect(frame.x + 40, row_y - 4, frame.width - 80, 26, {217, 238, 234});
+                surface::fill_pixel_rect(frame.x + 40, row_y - 4, list_row_width(frame, list.count), 26, {217, 238, 234});
             }
             surface::draw_text(frame.x + 54, row_y, list.names[index],
                                index == selected ? INK : MUTED, 1);
@@ -639,16 +706,23 @@ void draw_notes() {
                 character = 'r';
             } else if (in_rect(cx, cy, bar_x + 204, bar_y, 48, 26)) {
                 character = 'd';
-            } else {
+            } else if (!list_scrollbar_click(frame, cx, cy, list.count, first_visible, selected)) {
                 // A click on a row selects it; clicking the selected row opens it.
                 for (std::size_t row = 0; row < visible; ++row) {
-                    if (in_rect(cx, cy, frame.x + 40, frame.y + 158 + row * 32 - 4, frame.width - 80, 26)) {
+                    if (in_rect(cx, cy, frame.x + 40, frame.y + 158 + row * 32 - 4, list_row_width(frame, list.count), 26)) {
                         if (first_visible + row == selected) character = '\n';
                         else selected = first_visible + row;
                         break;
                     }
                 }
             }
+        } else if (code == input::SC_WHEEL_UP || code == input::SC_WHEEL_DOWN) {
+            if (!confirming_delete) list_wheel(code, list.count, first_visible, selected);
+        } else if (auto arrow = input::decode_arrow_key(code)) {
+            // Up/Down move the selection like W/S, Right opens like Enter.
+            if (*arrow == input::ArrowKey::Up) character = 'w';
+            else if (*arrow == input::ArrowKey::Down) character = 's';
+            else if (*arrow == input::ArrowKey::Right) character = '\n';
         } else {
             character = input::scancode_to_ascii(code);
         }
@@ -917,8 +991,6 @@ void draw_snake() {
     }
 }
 
-constexpr std::size_t SB_HEIGHT = 232; // Files scrollbar height in pixels
-
 void draw_file_manager() {
     std::size_t selected = 0;
     std::size_t first_visible = 0;
@@ -993,27 +1065,7 @@ void draw_file_manager() {
             surface::draw_text(frame.x + 48, frame.y + 144,
                                "EMPTY FOLDER", MUTED, 1);
         } else {
-            if (count > 8) {
-                // Scrollbar: arrow button at each end, a track with a thumb.
-                const std::size_t sb_x = frame.x + frame.width - 60;
-                const std::size_t sb_y = frame.y + 154;
-                const std::size_t track_y = sb_y + 22;
-                const std::size_t track_h = SB_HEIGHT - 44;
-                surface::fill_pixel_rect(sb_x, track_y, 20, track_h, {226, 224, 212});
-                const std::size_t thumb_h = scrollbar::thumb_height(track_h, count, 8);
-                const std::size_t thumb_y = track_y +
-                    scrollbar::thumb_offset(track_h, count, 8, first_visible);
-                surface::fill_pixel_rect(sb_x + 2, thumb_y, 16, thumb_h, {83, 160, 150});
-                draw_button(sb_x, sb_y, 20, "");
-                draw_button(sb_x, sb_y + SB_HEIGHT - 20, 20, "");
-                // Little triangles: the bitmap font has no arrow glyphs.
-                for (std::size_t i = 0; i < 4; ++i) {
-                    surface::fill_pixel_rect(sb_x + 9 - i, sb_y + 6 + i, 2 + 2 * i, 1, INK);
-                    surface::fill_pixel_rect(sb_x + 9 - i, sb_y + SB_HEIGHT - 7 - i, 2 + 2 * i, 1, INK);
-                }
-                fx::add(sb_x, sb_y, 20, 20);
-                fx::add(sb_x, sb_y + SB_HEIGHT - 20, 20, 20);
-            }
+            draw_list_scrollbar(frame, count, first_visible);
             const std::size_t visible_count = count - first_visible < 8
                 ? count - first_visible : 8;
             for (std::size_t row = 0; row < visible_count; ++row) {
@@ -1062,13 +1114,7 @@ void draw_file_manager() {
         }
         if (scancode == input::SC_WHEEL_UP || scancode == input::SC_WHEEL_DOWN) {
             // Mouse wheel: three rows per notch; the selection follows the window.
-            if (!previewing && count > 8) {
-                const std::size_t last = scrollbar::max_first(count, 8);
-                if (scancode == input::SC_WHEEL_UP) first_visible = first_visible > 3 ? first_visible - 3 : 0;
-                else first_visible = first_visible + 3 > last ? last : first_visible + 3;
-                if (selected < first_visible) selected = first_visible;
-                if (selected >= first_visible + 8) selected = first_visible + 7;
-            }
+            if (!previewing) list_wheel(scancode, count, first_visible, selected);
             continue;
         }
         if (is_close_click(frame, scancode)) return;
@@ -1091,20 +1137,8 @@ void draw_file_manager() {
                 character = '\n';
             } else if (in_rect(cx, cy, bar_x + 144, bar_y, 56, 26)) {
                 character = 'd';
-            } else if (count > 8 && in_rect(cx, cy, frame.x + frame.width - 60, frame.y + 154, 20, SB_HEIGHT)) {
-                // Scrollbar: scrolls the window, then keeps the selection inside it.
-                const std::size_t sb_y = frame.y + 154;
-                const std::size_t last = scrollbar::max_first(count, 8);
-                if (cy < static_cast<int>(sb_y + 22)) {
-                    if (first_visible > 0) --first_visible;
-                } else if (cy >= static_cast<int>(sb_y + SB_HEIGHT - 22)) {
-                    if (first_visible < last) ++first_visible;
-                } else {
-                    first_visible = scrollbar::first_for_click(
-                        SB_HEIGHT - 44, count, 8, static_cast<std::size_t>(cy) - (sb_y + 22));
-                }
-                if (selected < first_visible) selected = first_visible;
-                if (selected >= first_visible + 8) selected = first_visible + 7;
+            } else if (list_scrollbar_click(frame, cx, cy, count, first_visible, selected)) {
+                // scrolled
             } else {
                 // A click on a row selects it; clicking the selected row opens it.
                 const std::size_t shown = count - first_visible < 8 ? count - first_visible : 8;
