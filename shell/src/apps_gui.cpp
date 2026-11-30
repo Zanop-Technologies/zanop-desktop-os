@@ -486,25 +486,54 @@ std::size_t list_row_width(const AppFrame& frame, std::size_t total) {
     return frame.width - (total > LIST_ROWS ? 108 : 80);
 }
 
-void draw_list_scrollbar(const AppFrame& frame, std::size_t total, std::size_t first) {
-    if (total <= LIST_ROWS) return;
-    const std::size_t sb_x = frame.x + frame.width - 60;
-    const std::size_t sb_y = frame.y + 154;
-    const std::size_t track_y = sb_y + 22;
-    const std::size_t track_h = SB_HEIGHT - 44;
-    surface::fill_pixel_rect(sb_x, track_y, 20, track_h, {226, 224, 212});
-    const std::size_t thumb_h = scrollbar::thumb_height(track_h, total, LIST_ROWS);
-    const std::size_t thumb_y = track_y + scrollbar::thumb_offset(track_h, total, LIST_ROWS, first);
-    surface::fill_pixel_rect(sb_x + 2, thumb_y, 16, thumb_h, {83, 160, 150});
-    draw_button(sb_x, sb_y, 20, "");
-    draw_button(sb_x, sb_y + SB_HEIGHT - 20, 20, "");
+// Draws a scrollbar `h` pixels tall at (x, y) for `total` rows of which
+// `visible` show, the first being `first`. Nothing if everything fits.
+void draw_scrollbar(std::size_t x, std::size_t y, std::size_t h, std::size_t total,
+                    std::size_t visible, std::size_t first) {
+    if (total <= visible) return;
+    const std::size_t track_y = y + 22;
+    const std::size_t track_h = h - 44;
+    surface::fill_pixel_rect(x, track_y, 20, track_h, {226, 224, 212});
+    const std::size_t thumb_h = scrollbar::thumb_height(track_h, total, visible);
+    const std::size_t thumb_y = track_y + scrollbar::thumb_offset(track_h, total, visible, first);
+    surface::fill_pixel_rect(x + 2, thumb_y, 16, thumb_h, {83, 160, 150});
+    draw_button(x, y, 20, "");
+    draw_button(x, y + h - 20, 20, "");
     // Little triangles: the bitmap font has no arrow glyphs.
     for (std::size_t i = 0; i < 4; ++i) {
-        surface::fill_pixel_rect(sb_x + 9 - i, sb_y + 6 + i, 2 + 2 * i, 1, INK);
-        surface::fill_pixel_rect(sb_x + 9 - i, sb_y + SB_HEIGHT - 7 - i, 2 + 2 * i, 1, INK);
+        surface::fill_pixel_rect(x + 9 - i, y + 6 + i, 2 + 2 * i, 1, INK);
+        surface::fill_pixel_rect(x + 9 - i, y + h - 7 - i, 2 + 2 * i, 1, INK);
     }
-    fx::add(sb_x, sb_y, 20, 20);
-    fx::add(sb_x, sb_y + SB_HEIGHT - 20, 20, 20);
+    fx::add(x, y, 20, 20);
+    fx::add(x, y + h - 20, 20, 20);
+}
+
+// A click at (cx, cy): if it hit that scrollbar, scrolls `first` and returns true.
+bool scrollbar_click(std::size_t x, std::size_t y, std::size_t h, int cx, int cy,
+                     std::size_t total, std::size_t visible, std::size_t& first) {
+    if (total <= visible || !in_rect(cx, cy, x, y, 20, h)) return false;
+    const std::size_t last = scrollbar::max_first(total, visible);
+    if (cy < static_cast<int>(y + 22)) {
+        if (first > 0) --first;
+    } else if (cy >= static_cast<int>(y + h - 22)) {
+        if (first < last) ++first;
+    } else {
+        first = scrollbar::first_for_click(h - 44, total, visible,
+                                           static_cast<std::size_t>(cy) - (y + 22));
+    }
+    return true;
+}
+
+// One notch of the mouse wheel moves `first` by three rows.
+void wheel_scroll(std::uint8_t code, std::size_t total, std::size_t visible, std::size_t& first) {
+    if (total <= visible) return;
+    const std::size_t last = scrollbar::max_first(total, visible);
+    if (code == input::SC_WHEEL_UP) first = first > 3 ? first - 3 : 0;
+    else first = first + 3 > last ? last : first + 3;
+}
+
+void draw_list_scrollbar(const AppFrame& frame, std::size_t total, std::size_t first) {
+    draw_scrollbar(frame.x + frame.width - 60, frame.y + 154, SB_HEIGHT, total, LIST_ROWS, first);
 }
 
 // Keeps the selection inside the rows that are showing.
@@ -513,31 +542,17 @@ void keep_selection_visible(std::size_t first, std::size_t& selected) {
     if (selected >= first + LIST_ROWS) selected = first + LIST_ROWS - 1;
 }
 
-// A click at (cx, cy): if it hit the scrollbar, scrolls and returns true.
 bool list_scrollbar_click(const AppFrame& frame, int cx, int cy, std::size_t total,
                           std::size_t& first, std::size_t& selected) {
-    if (total <= LIST_ROWS || !in_rect(cx, cy, frame.x + frame.width - 60, frame.y + 154, 20, SB_HEIGHT))
-        return false;
-    const std::size_t sb_y = frame.y + 154;
-    const std::size_t last = scrollbar::max_first(total, LIST_ROWS);
-    if (cy < static_cast<int>(sb_y + 22)) {
-        if (first > 0) --first;
-    } else if (cy >= static_cast<int>(sb_y + SB_HEIGHT - 22)) {
-        if (first < last) ++first;
-    } else {
-        first = scrollbar::first_for_click(SB_HEIGHT - 44, total, LIST_ROWS,
-                                           static_cast<std::size_t>(cy) - (sb_y + 22));
-    }
+    if (!scrollbar_click(frame.x + frame.width - 60, frame.y + 154, SB_HEIGHT, cx, cy,
+                         total, LIST_ROWS, first)) return false;
     keep_selection_visible(first, selected);
     return true;
 }
 
-// One notch of the mouse wheel: three rows.
+// One notch of the mouse wheel over a list: three rows.
 void list_wheel(std::uint8_t code, std::size_t total, std::size_t& first, std::size_t& selected) {
-    if (total <= LIST_ROWS) return;
-    const std::size_t last = scrollbar::max_first(total, LIST_ROWS);
-    if (code == input::SC_WHEEL_UP) first = first > 3 ? first - 3 : 0;
-    else first = first + 3 > last ? last : first + 3;
+    wheel_scroll(code, total, LIST_ROWS, first);
     keep_selection_visible(first, selected);
 }
 
@@ -565,31 +580,48 @@ const char* notes_edit(const char* file_name, bool is_new) {
     }
     bool saved = false;
     const char* result = "";
+    constexpr std::size_t EDIT_COLS = 63;   // characters per row
+    constexpr std::size_t EDIT_ROWS = 13;   // rows showing at once
+    std::size_t view_first = 0;             // first row showing
+    bool to_bottom = true;                  // typing keeps the end of the note in view
     while (true) {
+        // How many rows the note takes (newlines and wrapping), and where the
+        // cursor is: the end of the text.
+        std::size_t total_rows = 1;
+        std::size_t cursor_col = 0;
+        for (std::size_t index = 0; index < length; ++index) {
+            if (note[index] == '\n') { ++total_rows; cursor_col = 0; continue; }
+            if (cursor_col == EDIT_COLS) { ++total_rows; cursor_col = 0; }
+            ++cursor_col;
+        }
+        const std::size_t last_first = scrollbar::max_first(total_rows, EDIT_ROWS);
+        if (to_bottom) view_first = last_first;
+        to_bottom = false;
+        if (view_first > last_first) view_first = last_first;
+
         AppFrame frame = draw_frame("NOTES", subtitle);
         surface::fill_pixel_rect(frame.x + 28, frame.y + 112, frame.width - 56,
                                  frame.height - 164, {250, 249, 239});
 
         std::size_t row = 0;
         std::size_t column = 0;
-        char line[64];
-        clear_text(line, sizeof(line));
-        for (std::size_t index = 0; index <= length; ++index) {
-            if (note[index] == '\n' || note[index] == '\0' || column == sizeof(line) - 1) {
-                line[column] = '\0';
-                surface::draw_text(frame.x + 46, frame.y + 130 + row * 20, line, INK, 1);
-                ++row;
-                column = 0;
-                line[0] = '\0';
-                if (note[index] == '\0' || row > 13) break;
-            } else {
-                line[column++] = note[index];
-            }
+        char line[EDIT_COLS + 1];
+        auto flush_row = [&]() {
+            if (row < view_first || row >= view_first + EDIT_ROWS) return;
+            line[column] = '\0';
+            surface::draw_text(frame.x + 46, frame.y + 130 + (row - view_first) * 20, line, INK, 1);
+        };
+        for (std::size_t index = 0; index < length; ++index) {
+            if (note[index] == '\n') { flush_row(); ++row; column = 0; continue; }
+            if (column == EDIT_COLS) { flush_row(); ++row; column = 0; }
+            line[column++] = note[index];
         }
-        if (!saved && row < 14) {
-            surface::fill_pixel_rect(frame.x + 46 + column * 6, frame.y + 130 + row * 20,
+        flush_row();
+        if (!saved && row >= view_first && row < view_first + EDIT_ROWS) {
+            surface::fill_pixel_rect(frame.x + 46 + column * 6, frame.y + 130 + (row - view_first) * 20,
                                      2, 10, TEAL);
         }
+        draw_scrollbar(frame.x + frame.width - 56, frame.y + 120, 260, total_rows, EDIT_ROWS, view_first);
         if (saved) surface::draw_text(frame.x + 46, frame.y + frame.height - 55,
                                      result[0] == 'S' ? "SAVED - PRESS A KEY" : result,
                                      result[0] == 'S' ? TEAL : CORAL, 1);
@@ -598,6 +630,21 @@ const char* notes_edit(const char* file_name, bool is_new) {
 
         std::uint8_t code = input::read_scancode();
         if (saved) return result[0] == 'S' ? "NOTE SAVED" : result;
+        // Scrolling: mouse wheel, scrollbar clicks and Up/Down arrow keys move
+        // the view; typing brings the end of the note back into view.
+        if (code == input::SC_WHEEL_UP || code == input::SC_WHEEL_DOWN) {
+            wheel_scroll(code, total_rows, EDIT_ROWS, view_first);
+            continue;
+        }
+        if (code == input::SC_MOUSE_CLICK &&
+            scrollbar_click(frame.x + frame.width - 56, frame.y + 120, 260,
+                            input::last_click_x(), input::last_click_y(),
+                            total_rows, EDIT_ROWS, view_first)) continue;
+        if (auto arrow = input::decode_arrow_key(code)) {
+            if (*arrow == input::ArrowKey::Up && view_first > 0) --view_first;
+            else if (*arrow == input::ArrowKey::Down && view_first < last_first) ++view_first;
+            continue;
+        }
         const bool save_clicked = code == input::SC_MOUSE_CLICK &&
             in_rect(input::last_click_x(), input::last_click_y(),
                     frame.x + frame.width - 110, frame.y + frame.height - 46, 80, 26);
@@ -613,6 +660,7 @@ const char* notes_edit(const char* file_name, bool is_new) {
         }
         auto character = input::scancode_to_ascii(code);
         if (!character) continue;
+        to_bottom = true;
         if (*character == '\b') {
             if (length > 0) note[--length] = '\0';
         } else if (*character == '\n') {
@@ -1324,6 +1372,7 @@ void draw_wifi() {
     std::size_t password_len = 0;
     password[0] = '\0';
     constexpr std::size_t VISIBLE = 8;
+    std::size_t net_first = 0;   // first network showing; the list scrolls past 8
 
     auto set_message = [&](const char* text, bool error) {
         std::size_t i = 0;
@@ -1417,11 +1466,15 @@ void draw_wifi() {
             } else if (manager.network_count() == 0) {
                 surface::draw_text(frame.x + 32, frame.y + 160, "NO NETWORKS FOUND - PRESS R", MUTED, 1);
             }
-            for (std::size_t i = 0; i < manager.network_count() && i < VISIBLE; ++i) {
-                const wifi::Network& net = manager.network(i);
+            if (net_first > scrollbar::max_first(manager.network_count(), VISIBLE))
+                net_first = scrollbar::max_first(manager.network_count(), VISIBLE);
+            const std::size_t net_width = manager.network_count() > VISIBLE ? frame.width - 80
+                                                                              : frame.width - 48;
+            for (std::size_t i = 0; i < VISIBLE && net_first + i < manager.network_count(); ++i) {
+                const wifi::Network& net = manager.network(net_first + i);
                 const std::size_t y = frame.y + 150 + i * 24;
                 const bool active = up && wifi::detail::same(net.ssid, manager.connected_ssid());
-                if (active) surface::fill_pixel_rect(frame.x + 24, y - 4, frame.width - 48, 22,
+                if (active) surface::fill_pixel_rect(frame.x + 24, y - 4, net_width, 22,
                                                      {208, 232, 232});
                 char num[3] = {static_cast<char>('1' + i), '\0', '\0'};
                 surface::draw_text(frame.x + 32, y, num, MUTED, 1);
@@ -1437,6 +1490,8 @@ void draw_wifi() {
                 if (active) surface::draw_text(frame.x + 430, y, "CONNECTED", TEAL, 1);
                 else if (manager.is_saved(net.ssid)) surface::draw_text(frame.x + 430, y, "SAVED", MUTED, 1);
             }
+            draw_scrollbar(frame.x + frame.width - 52, frame.y + 146, VISIBLE * 24,
+                           manager.network_count(), VISIBLE, net_first);
             if (message[0]) surface::draw_text(frame.x + 32, frame.y + 350, message,
                                                message_is_error ? CORAL : TEAL, 1);
             draw_button(frame.x + 32, frame.y + 372, 130, "R  REFRESH");
@@ -1465,9 +1520,12 @@ void draw_wifi() {
                                 frame.width - 48, 22))
                         c = static_cast<char>('1' + i);
             } else {
-                for (std::size_t i = 0; i < manager.network_count() && i < VISIBLE; ++i)
+                if (scrollbar_click(frame.x + frame.width - 52, frame.y + 146, VISIBLE * 24,
+                                    event.x, event.y, manager.network_count(), VISIBLE, net_first))
+                    continue;                      // scrolled the list
+                for (std::size_t i = 0; i < VISIBLE && net_first + i < manager.network_count(); ++i)
                     if (in_rect(event.x, event.y, frame.x + 24, frame.y + 146 + i * 24,
-                                frame.width - 48, 22))
+                                manager.network_count() > VISIBLE ? frame.width - 80 : frame.width - 48, 22))
                         c = static_cast<char>('1' + i);
                 if (in_rect(event.x, event.y, frame.x + 32, frame.y + 372, 130, 26)) c = 'r';
                 else if (in_rect(event.x, event.y, frame.x + 174, frame.y + 372, 150, 26)) c = 'd';
@@ -1476,6 +1534,17 @@ void draw_wifi() {
             if (!escape && c == 0) continue; // click on nothing
         } else if (event.scancode == 0x01) {
             escape = true;
+        } else if (event.scancode == input::SC_WHEEL_UP || event.scancode == input::SC_WHEEL_DOWN) {
+            if (mode == WifiMode::List) wheel_scroll(event.scancode, manager.network_count(), VISIBLE, net_first);
+            continue;
+        } else if (auto arrow = input::decode_arrow_key(event.scancode)) {
+            // Up/Down scroll the network list a row at a time.
+            if (mode == WifiMode::List) {
+                if (*arrow == input::ArrowKey::Up && net_first > 0) --net_first;
+                else if (*arrow == input::ArrowKey::Down &&
+                         net_first < scrollbar::max_first(manager.network_count(), VISIBLE)) ++net_first;
+            }
+            continue;
         } else {
             auto character = input::scancode_to_ascii(event.scancode);
             if (!character) continue;
@@ -1528,7 +1597,7 @@ void draw_wifi() {
         }
 
         if (c >= '1' && c <= '8') {
-            const std::size_t i = static_cast<std::size_t>(c - '1');
+            const std::size_t i = net_first + static_cast<std::size_t>(c - '1');
             if (i >= manager.network_count()) continue;
             const wifi::Network net = manager.network(i);
             if (net.security == wifi::Security::Open || manager.is_saved(net.ssid)) {
