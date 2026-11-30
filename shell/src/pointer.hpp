@@ -134,6 +134,7 @@ inline bool service(int& click_x, int& click_y) {
     bool clicked = false;
     while (auto event = input::try_read_mouse_event()) {
         moved = true;
+        if ((*event).wheel != 0) input::add_wheel((*event).wheel);
         if (apply(*event)) {
             clicked = true;
             click_x = cursor_x;

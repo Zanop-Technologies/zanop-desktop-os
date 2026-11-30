@@ -18,6 +18,12 @@ namespace input {
 // the high bit set, so scancode_to_ascii() ignores it like a key release.
 constexpr std::uint8_t SC_MOUSE_CLICK = 0xFE;
 
+// Pseudo-scancodes for one notch of the mouse wheel. Like SC_MOUSE_CLICK they
+// have the high bit set, so screens that do not scroll ignore them as they
+// ignore a key release.
+constexpr std::uint8_t SC_WHEEL_UP = 0xFD;
+constexpr std::uint8_t SC_WHEEL_DOWN = 0xFC;
+
 // The mouse sink is called whenever a screen waits for or polls the keyboard;
 // it moves the pointer and returns true (with the click position) on a click.
 using MouseSink = bool (*)(int& click_x, int& click_y);
@@ -33,7 +39,12 @@ struct MouseEvent {
 	int delta_x;
 	int delta_y;
 	std::uint8_t buttons;
+	int wheel; // positive = scroll down
 };
+
+// Called by the mouse sink with the wheel movement of each packet; the notches
+// are handed out one at a time by read_scancode()/try_read_scancode().
+void add_wheel(int notches);
 
 // Arrow keys arrive as an 0xE0 prefix byte followed by a second scancode (see
 // arrow_keys.hpp). Pass EVERY scancode a screen reads to this, in order; it

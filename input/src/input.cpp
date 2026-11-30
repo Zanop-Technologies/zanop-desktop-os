@@ -8,11 +8,25 @@ namespace {
 MouseSink mouse_sink = nullptr;
 int click_x = 0;
 int click_y = 0;
+int pending_wheel = 0; // notches not yet returned; positive = down
 
 bool poll_mouse() {
     return mouse_sink != nullptr && mouse_sink(click_x, click_y);
 }
+
+// One wheel notch as a pseudo-scancode, or 0 if none is waiting.
+std::uint8_t take_wheel() {
+    if (pending_wheel > 0) { --pending_wheel; return SC_WHEEL_DOWN; }
+    if (pending_wheel < 0) { ++pending_wheel; return SC_WHEEL_UP; }
+    return 0;
+}
 } // namespace
+
+void add_wheel(int notches) {
+    pending_wheel += notches;
+    if (pending_wheel > 32) pending_wheel = 32;
+    if (pending_wheel < -32) pending_wheel = -32;
+}
 
 void set_mouse_sink(MouseSink sink) { mouse_sink = sink; }
 int last_click_x() { return click_x; }
@@ -22,6 +36,7 @@ std::uint8_t read_scancode() {
     while (true) {
         if (auto code = Drivers::Keyboard::try_read_scancode()) return *code;
         if (poll_mouse()) return SC_MOUSE_CLICK;
+        if (auto wheel = take_wheel()) return wheel;
         __asm__ volatile("hlt"); // any interrupt (keyboard, mouse, timer) wakes us
     }
 }
@@ -29,6 +44,7 @@ std::uint8_t read_scancode() {
 std::optional<std::uint8_t> try_read_scancode() {
     if (auto code = Drivers::Keyboard::try_read_scancode()) return code;
     if (poll_mouse()) return SC_MOUSE_CLICK;
+    if (auto wheel = take_wheel()) return wheel;
     return std::nullopt;
 }
 
@@ -46,7 +62,7 @@ std::optional<ArrowKey> decode_arrow_key(std::uint8_t scancode) {
 std::optional<MouseEvent> try_read_mouse_event() {
     auto event = Drivers::Mouse::try_read_event();
     if (!event) return std::nullopt;
-    return MouseEvent{(*event).delta_x, (*event).delta_y, (*event).buttons};
+    return MouseEvent{(*event).delta_x, (*event).delta_y, (*event).buttons, (*event).wheel};
 }
 
 bool mouse_available() {

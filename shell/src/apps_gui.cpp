@@ -749,7 +749,8 @@ void draw_file_manager() {
         std::optional<char> character;
         while (true) {
             scancode = input::read_scancode();
-            if (scancode == input::SC_MOUSE_CLICK || scancode == 0x01) break;
+            if (scancode == input::SC_MOUSE_CLICK || scancode == 0x01 ||
+                scancode == input::SC_WHEEL_UP || scancode == input::SC_WHEEL_DOWN) break;
             if (auto arrow = input::decode_arrow_key(scancode)) {
                 // Up/Down move the selection like W/S. Left goes up a folder
                 // (Backspace) and Right opens (Enter). Right is not mapped to
@@ -764,6 +765,17 @@ void draw_file_manager() {
             }
             character = input::scancode_to_ascii(scancode);
             if (character) break;
+        }
+        if (scancode == input::SC_WHEEL_UP || scancode == input::SC_WHEEL_DOWN) {
+            // Mouse wheel: three rows per notch; the selection follows the window.
+            if (!previewing && count > 8) {
+                const std::size_t last = scrollbar::max_first(count, 8);
+                if (scancode == input::SC_WHEEL_UP) first_visible = first_visible > 3 ? first_visible - 3 : 0;
+                else first_visible = first_visible + 3 > last ? last : first_visible + 3;
+                if (selected < first_visible) selected = first_visible;
+                if (selected >= first_visible + 8) selected = first_visible + 7;
+            }
+            continue;
         }
         if (is_close_click(frame, scancode)) return;
         if (scancode == 0x01) {
