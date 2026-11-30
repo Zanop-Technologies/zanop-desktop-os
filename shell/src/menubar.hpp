@@ -93,6 +93,7 @@ inline std::size_t items(int menu, Item* out) {
     }
     case SYSTEM:
         out[n++] = {"SETTINGS", "settings"};
+        out[n++] = {"USERS", "users"};
         out[n++] = {"WI-FI", "wifi"};
         out[n++] = {"ABOUT", "about"};
         break;
