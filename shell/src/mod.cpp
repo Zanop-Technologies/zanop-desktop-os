@@ -9,6 +9,7 @@
 #include "../../compositor/src/window.hpp"
 #include "../../compositor/src/surface.hpp"
 #include "../../input/src/input.hpp"
+#include "../../login/src/login_screen.hpp"
 #include "../../installer/src/installer.hpp"
 #include "../../../zanop-kernel/src/drivers/vga.hpp"
 #include "../../../zanop-kernel/src/apps/apps.hpp"
@@ -98,7 +99,11 @@ void run_action(const char* action, bool& menu_open, compositor::Window& menu) {
         return;
     }
     g_dropdown = menubar::NONE;
-    if (menubar::same(action, "theme-ocean")) { set_warm_theme(false); redraw(menu_open, &menu); }
+    if (menubar::same(action, "users")) {
+        login_screen::open_users();
+        redraw(menu_open, &menu);
+    }
+    else if (menubar::same(action, "theme-ocean")) { set_warm_theme(false); redraw(menu_open, &menu); }
     else if (menubar::same(action, "theme-ember")) { set_warm_theme(true); redraw(menu_open, &menu); }
     else launch_app(action, menu_open, menu);
 }
@@ -154,6 +159,7 @@ void run() {
     detect_installation();
     // From here on the pointer is composited after every present(), so it
     // shows (and clicks work) on the desktop and inside every app.
+    pointer::enabled = true;
     pointer::center();
     pointer::install();
     wifi_startup();
@@ -174,6 +180,13 @@ void run() {
     bool alt_down = false;
 
     while (true) {
+        if (login_screen::relogin_requested()) {
+            login_screen::clear_relogin_request();
+            pointer::enabled = false;
+            surface::set_present_hook(nullptr);
+            input::set_mouse_sink(nullptr);
+            return;
+        }
         if (auto scancode = input::try_read_scancode()) {
             const std::uint8_t sc = *scancode;
             if (sc == input::SC_MOUSE_CLICK) {

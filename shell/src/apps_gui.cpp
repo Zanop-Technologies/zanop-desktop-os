@@ -7,6 +7,7 @@
 #include "wifi.hpp"
 #include "../../compositor/src/surface.hpp"
 #include "../../input/src/input.hpp"
+#include "../../login/src/login_screen.hpp"
 #include "../../../zanop-kernel/src/fs/fs.hpp"
 #include "../../../zanop-kernel/src/drivers/e1000.hpp"
 #include "../../../zanop-kernel/src/net/arp.hpp"
@@ -1347,6 +1348,7 @@ void draw_terminal() {
                 echoed[e] = '\0';
                 term_push_line(echoed);
                 legacy_shell::run_command(input_text);
+                if (login_screen::relogin_requested()) break;
                 for (std::size_t i = 0; i <= input_len; ++i) input_text[i] = '\0';
                 input_len = 0;
             }

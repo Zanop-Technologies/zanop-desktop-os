@@ -5,15 +5,6 @@
 // NOTE: relative path above assumes zanop-desktop-os and zanop-kernel
 // sit as sibling folders. Adjust if your local layout differs.
 
-extern "C" void* memcpy(void* destination, const void* source, std::size_t count) {
-    auto* dst = static_cast<unsigned char*>(destination);
-    auto* src = static_cast<const unsigned char*>(source);
-    for (std::size_t i = 0; i < count; ++i) {
-        dst[i] = src[i];
-    }
-    return destination;
-}
-
 namespace surface {
 
 namespace {
@@ -40,8 +31,32 @@ const std::uint8_t* glyph_for(Font font, char character) {
 
 } // namespace
 
+namespace {
+void (*present_hook)() = nullptr;
+bool in_present_hook = false;
+
+void run_present_hook() {
+    if (present_hook == nullptr || in_present_hook) return;
+    in_present_hook = true;
+    present_hook();
+    in_present_hook = false;
+}
+}
+
 void present() {
     Framebuffer::present();
+    run_present_hook();
+}
+
+void present_rect(std::size_t x, std::size_t y, std::size_t width, std::size_t height) {
+    Framebuffer::present_rect(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y),
+                              static_cast<std::uint32_t>(width),
+                              static_cast<std::uint32_t>(height));
+    run_present_hook();
+}
+
+void set_present_hook(void (*hook)()) {
+    present_hook = hook;
 }
 
 bool double_buffered() {

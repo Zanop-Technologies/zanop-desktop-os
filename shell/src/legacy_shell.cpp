@@ -20,6 +20,8 @@
 #include "memory/allocator.hpp"
 #include "signals.hpp"
 #include "drivers/vga.hpp"
+#include "../../../zanop-kernel/src/auth/auth_shell.hpp"
+#include "../../login/src/login_screen.hpp"
 
 namespace {
 char line[256];
@@ -151,6 +153,8 @@ void hlp_command() {
     output("  wrt <file> <text>    write text into a file");
     output("  sy stat              computer stats");
     output("  sy tsk               task manager (process list)");
+    output("  usr <cmd>            manage accounts");
+    output("  lg [--all]           sign out");
     output("  pwd                  print working directory");
     output("  clr                  clear the screen");
     output("  echo <text>          print text");
@@ -181,6 +185,10 @@ void run_command(const char* line_text) {
     while (line_text[start] == ' ') ++start;
     const char* rest = line_text + start;
     if (!rest[0]) return;
+
+    const auth_shell::Result auth_result = auth_shell::run(rest, output);
+    if (auth_result.logout_requested) { login_screen::request_relogin(); return; }
+    if (auth_result.handled) return;
 
     // -- ECMXS commands (the native set) -----------------------------------
     if (token(rest, "chd")) { chd_command(arg(rest + 3)); return; }
@@ -276,6 +284,7 @@ void run() {
         out(computer_name()); out("@shell~"); out(current_directory); out("$ ");
         const size_t count = Terminal::read_line(line, sizeof(line));
         if (count) run_command(line);
+        if (login_screen::relogin_requested()) { login_screen::clear_relogin_request(); return; }
         Process::yield();
     }
 }
