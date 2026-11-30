@@ -1292,12 +1292,20 @@ void draw_settings() {
 // command engine as the text-mode terminal, but inside an app frame: each
 // command is one line of input, its output is appended to a scrolling
 // buffer, and the prompt is "<computer>@shell~$".
-constexpr std::size_t TERM_LINES = 14;
+// History kept for scrolling back: far more lines than fit on the screen.
+constexpr std::size_t TERM_LINES = 200;
 constexpr std::size_t TERM_COLS = 74;
 char term_lines[TERM_LINES][TERM_COLS];
 std::size_t term_head = 0;   // index of the next line to write
 std::size_t term_used = 0;   // lines currently held (up to TERM_LINES)
 bool term_app_open = false;  // lets Ctrl+Alt+T in the desktop loop know
+// Scroll-back: how many screen rows the view is moved up from the bottom.
+// term_draw() clamps it and records the geometry the click handler needs.
+std::size_t term_back = 0;
+std::size_t term_max_back = 0;   // largest useful term_back right now
+std::size_t term_rows_total = 0; // screen rows of history, after wrapping
+std::size_t term_rows_shown = 0; // history rows that fit above the prompt
+constexpr std::size_t TERM_BAR_W = 12;
 
 void term_push_line(const char* text) {
     // A command's output can contain embedded newlines (e.g. cat of a file
@@ -1341,19 +1349,35 @@ void term_draw(const AppFrame& frame, const char* input_text,
         const auto len = text_length(term_lines[row]);
         total += len ? (len + columns - 1) / columns : 1;
     }
-    const std::size_t skip = total >= rows ? total - rows + 1 : 0;
+    const std::size_t max_skip = total >= rows ? total - rows + 1 : 0;
+    if (term_back > max_skip) term_back = max_skip;
+    const std::size_t skip = max_skip - term_back;
+    term_max_back = max_skip;
+    term_rows_total = total;
+    term_rows_shown = rows - 1;
     std::size_t seen = 0, y = frame.y + 76;
     for (std::size_t r = 0; r < term_used; ++r) {
         const auto row = (term_head + TERM_LINES - term_used + r) % TERM_LINES;
         const auto len = text_length(term_lines[row]);
         for (std::size_t offset = 0; offset < len || offset == 0; offset += columns) {
             if (seen++ < skip) continue;
+            if (y >= frame.y + 76 + (rows - 1) * 16) break; // scrolled back: the prompt stays at the bottom
             char line[TERM_COLS] = {};
             for (std::size_t i = 0; i < columns && offset + i < len; ++i)
                 line[i] = term_lines[row][offset + i];
             surface::draw_text(frame.x + 24, y, line, foreground, 1, font);
             y += 16;
         }
+    }
+    if (max_skip > 0) {
+        // Scrollbar on the right edge, only while there is history to scroll.
+        const std::size_t track_h = term_rows_shown * 16;
+        const std::size_t bar_x = frame.x + frame.width - 16 - TERM_BAR_W;
+        surface::fill_pixel_rect(bar_x, frame.y + 76, TERM_BAR_W, track_h, {38, 38, 38});
+        surface::fill_pixel_rect(bar_x + 2,
+            frame.y + 76 + scrollbar::thumb_offset(track_h, total, term_rows_shown, skip),
+            TERM_BAR_W - 4, scrollbar::thumb_height(track_h, total, term_rows_shown),
+            term_back ? green : Color{110, 110, 110});
     }
     const auto prompt_len = text_length(prompt);
     const auto input_len = text_length(input_text);
@@ -1374,6 +1398,7 @@ void draw_terminal() {
     term_app_open = true;
     AppFrame frame = draw_frame("TERMINAL", "ECMXS - TYPE HLP FOR COMMANDS", true);
     term_clear();
+    term_back = 0;
     term_push_line("Welcome to the Zanop Terminal");
     term_push_line("Zanop ECMXS does not come with any liability of any kind.");
     term_push_line("All guides are in the wiki of our GitHub Organization at");
@@ -1399,8 +1424,41 @@ void draw_terminal() {
     while (true) {
         const std::uint8_t scancode = input::read_scancode();
         if (scancode == 0x01 || is_close_click(frame, scancode)) break; // ESC or close square
+        // Scroll back through the output: mouse wheel (3 rows), Up/Down arrows
+        // (1 row), or a click on the scrollbar. Typing returns to the bottom.
+        if (scancode == input::SC_WHEEL_UP || scancode == input::SC_WHEEL_DOWN) {
+            if (scancode == input::SC_WHEEL_UP) term_back += 3;
+            else term_back = term_back > 3 ? term_back - 3 : 0;
+            term_draw(frame, input_text, prompt);
+            continue;
+        }
+        if (scancode == input::SC_MOUSE_CLICK) {
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            const std::size_t bar_x = frame.x + frame.width - 16 - TERM_BAR_W;
+            const std::size_t track_h = term_rows_shown * 16;
+            if (term_max_back > 0 && in_rect(cx, cy, bar_x, frame.y + 76, TERM_BAR_W, track_h)) {
+                const std::size_t skip = scrollbar::first_for_click(
+                    track_h, term_rows_total, term_rows_shown,
+                    static_cast<std::size_t>(cy) - (frame.y + 76));
+                term_back = term_max_back - (skip > term_max_back ? term_max_back : skip);
+                term_draw(frame, input_text, prompt);
+            }
+            continue;
+        }
+        if (auto arrow = input::decode_arrow_key(scancode)) {
+            if (*arrow == input::ArrowKey::Up) ++term_back;
+            else if (*arrow == input::ArrowKey::Down && term_back > 0) --term_back;
+            else continue;
+            term_draw(frame, input_text, prompt);
+            continue;
+        }
         auto character = input::scancode_to_ascii(scancode);
         if (!character) continue;
+        if (term_back != 0) {            // any typing jumps back to the bottom
+            term_back = 0;
+            term_draw(frame, input_text, prompt);
+        }
         if (*character == '\b' || *character == 127) {
             if (input_len) {
                 --input_len;
