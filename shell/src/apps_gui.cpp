@@ -120,11 +120,32 @@ AppFrame draw_frame(const char* title, const char* subtitle, bool dark_theme = f
     surface::fill_pixel_rect(frame.x + frame.width - 36, frame.y + 20, 14, 14, CORAL);
     surface::draw_text(frame.x + 24, frame.y + frame.height - 25,
                        "ESC BACK", dark_theme ? Color{172, 188, 198} : MUTED, 1);
-    // Every app builds its whole frame through draw_frame(), so flipping
-    // here is the single point that makes each app visible. Without it the
-    // apps drew into the back buffer and the user saw nothing at all.
-    surface::present();
+    // No flip here: the caller paints its content on top and flips once with
+    // present_frame(). Flipping the bare frame first showed an empty window
+    // for a moment on every redraw, which looked like a glitch on each click.
     return frame;
+}
+
+// Flips a finished app window to the display, once. The whole screen is
+// flipped, not just the window: hover and press highlights are painted straight
+// onto the display (see fx.hpp), and a highlight left on the desktop icon that
+// opened the app would stay behind if only the window area were redrawn.
+void present_frame(const AppFrame&) {
+    surface::present();
+}
+
+// Like input::read_scancode(), but key releases are swallowed. A release changes
+// nothing on screen, yet it used to redraw the whole window (every key press
+// makes two events). scancode_to_ascii() still sees them so Shift keeps working.
+std::uint8_t read_press() {
+    while (true) {
+        const std::uint8_t code = input::read_scancode();
+        if (code >= 0x80 && code < 0xE0) {
+            (void)input::scancode_to_ascii(code);
+            continue;
+        }
+        return code;
+    }
 }
 
 // True if `code` is a mouse click on the red close square draw_frame() paints
@@ -166,9 +187,42 @@ void draw_button(std::size_t x, std::size_t y, std::size_t w, const char* label)
     surface::draw_text(x + 10, y + 7, label, INK, 1);
 }
 
+// A small pop-up menu at the pointer (right-click). Shows `count` labels, waits,
+// and returns the index of the item clicked, or -1 if the person clicked
+// elsewhere, pressed ESC or right-clicked again. The caller redraws its screen
+// afterwards, which also removes the menu.
+int context_menu(int at_x, int at_y, const char* const* labels, std::size_t count) {
+    constexpr std::size_t ITEM_H = 26;
+    constexpr std::size_t WIDTH = 120;
+    const std::size_t height = count * ITEM_H;
+    std::size_t x = at_x > 0 ? static_cast<std::size_t>(at_x) : 0;
+    std::size_t y = at_y > 0 ? static_cast<std::size_t>(at_y) : 0;
+    if (x + WIDTH + 6 > surface::pixel_width()) x = surface::pixel_width() - WIDTH - 6;
+    if (y + height + 6 > surface::pixel_height()) y = surface::pixel_height() - height - 6;
+    surface::fill_pixel_rect(x + 4, y + 4, WIDTH, height, {7, 16, 25});      // shadow
+    surface::fill_pixel_rect(x - 2, y - 2, WIDTH + 4, height + 4, TEAL);     // border
+    for (std::size_t i = 0; i < count; ++i) {
+        surface::fill_pixel_rect(x, y + i * ITEM_H, WIDTH, ITEM_H, {232, 240, 242});
+        surface::draw_text(x + 12, y + i * ITEM_H + 8, labels[i], INK, 1);
+        fx::add(x, y + i * ITEM_H, WIDTH, ITEM_H);
+    }
+    surface::present_rect(x - 2, y - 2, WIDTH + 10, height + 10);
+    while (true) {
+        const std::uint8_t code = read_press();
+        if (code == input::SC_MOUSE_CLICK) {
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            for (std::size_t i = 0; i < count; ++i)
+                if (in_rect(cx, cy, x, y + i * ITEM_H, WIDTH, ITEM_H)) return static_cast<int>(i);
+            return -1;
+        }
+        if (code == input::SC_MOUSE_RIGHT || code == 0x01) return -1;
+    }
+}
+
 // Waits for a key press or a mouse click (the pointer is handled by the input layer).
 UiEvent wait_ui_event() {
-    const std::uint8_t code = input::read_scancode();
+    const std::uint8_t code = read_press();
     if (code == input::SC_MOUSE_CLICK) return {true, 0, input::last_click_x(), input::last_click_y()};
     return {false, code, 0, 0};
 }
@@ -320,8 +374,8 @@ void draw_calculator() {
             surface::draw_text(x + key_width / 2 - 3, y + 17, keys[index], INK, 1);
         }
 
-        surface::present();
-        std::uint8_t code = input::read_scancode();
+        present_frame(frame);
+        std::uint8_t code = read_press();
         if (code == 0x01 || is_close_click(frame, code)) return;
         std::optional<char> character;
         if (code == input::SC_MOUSE_CLICK) {
@@ -435,9 +489,9 @@ bool notes_prompt_name(const char* title, char* name, std::size_t capacity,
         draw_button(frame.x + 46, frame.y + 256, 64, "OK");
         draw_button(frame.x + 122, frame.y + 256, 88, "CANCEL");
         if (error) surface::draw_text(frame.x + 46, frame.y + frame.height - 55, error, CORAL, 1);
-        surface::present();
+        present_frame(frame);
 
-        const std::uint8_t code = input::read_scancode();
+        const std::uint8_t code = read_press();
         if (code == 0x01 || is_close_click(frame, code)) return false;
         std::optional<char> character;
         if (code == input::SC_MOUSE_CLICK) {
@@ -626,9 +680,9 @@ const char* notes_edit(const char* file_name, bool is_new) {
                                      result[0] == 'S' ? "SAVED - PRESS A KEY" : result,
                                      result[0] == 'S' ? TEAL : CORAL, 1);
         else draw_button(frame.x + frame.width - 110, frame.y + frame.height - 46, 80, "SAVE");
-        surface::present();
+        present_frame(frame);
 
-        std::uint8_t code = input::read_scancode();
+        std::uint8_t code = read_press();
         if (saved) return result[0] == 'S' ? "NOTE SAVED" : result;
         // Scrolling: mouse wheel, scrollbar clicks and Up/Down arrow keys move
         // the view; typing brings the end of the note back into view.
@@ -731,9 +785,9 @@ void draw_notes() {
         } else if (status) {
             surface::draw_text(frame.x + 48, frame.y + frame.height - 52, status, TEAL, 1);
         }
-        surface::present();
+        present_frame(frame);
 
-        const std::uint8_t code = input::read_scancode();
+        const std::uint8_t code = read_press();
         if (is_close_click(frame, code)) return;
         if (code == 0x01) {
             if (confirming_delete) { confirming_delete = false; status = nullptr; continue; }
@@ -762,6 +816,23 @@ void draw_notes() {
                         else selected = first_visible + row;
                         break;
                     }
+                }
+            }
+        } else if (code == input::SC_MOUSE_RIGHT) {
+            // Right-click on a note: select it and offer Open / Rename / Delete.
+            if (!confirming_delete) {
+                const int cx = input::last_click_x();
+                const int cy = input::last_click_y();
+                for (std::size_t row = 0; row < visible; ++row) {
+                    if (!in_rect(cx, cy, frame.x + 40, frame.y + 158 + row * 32 - 4,
+                                 list_row_width(frame, list.count), 26)) continue;
+                    selected = first_visible + row;
+                    static const char* const items[] = {"OPEN", "RENAME", "DELETE"};
+                    const int choice = context_menu(cx, cy, items, 3);
+                    if (choice == 0) character = '\n';
+                    else if (choice == 1) character = 'r';
+                    else if (choice == 2) character = 'd';
+                    break;
                 }
             }
         } else if (code == input::SC_WHEEL_UP || code == input::SC_WHEEL_DOWN) {
@@ -1134,7 +1205,7 @@ void draw_file_manager() {
             }
         }
 
-        surface::present();
+        present_frame(frame);
         // Wait for something that changes the screen. Key releases, the 0xE0
         // prefix of the arrow keys and keys the app does not use change nothing,
         // so they must not redraw: redrawing the whole window for each of them
@@ -1143,7 +1214,8 @@ void draw_file_manager() {
         std::optional<char> character;
         while (true) {
             scancode = input::read_scancode();
-            if (scancode == input::SC_MOUSE_CLICK || scancode == 0x01 ||
+            if (scancode == input::SC_MOUSE_CLICK || scancode == input::SC_MOUSE_RIGHT ||
+                scancode == 0x01 ||
                 scancode == input::SC_WHEEL_UP || scancode == input::SC_WHEEL_DOWN) break;
             if (auto arrow = input::decode_arrow_key(scancode)) {
                 // Up/Down move the selection like W/S. Left goes up a folder
@@ -1163,6 +1235,25 @@ void draw_file_manager() {
         if (scancode == input::SC_WHEEL_UP || scancode == input::SC_WHEEL_DOWN) {
             // Mouse wheel: three rows per notch; the selection follows the window.
             if (!previewing) list_wheel(scancode, count, first_visible, selected);
+            continue;
+        }
+        if (scancode == input::SC_MOUSE_RIGHT && !previewing) {
+            // Right-click on a row: select it and offer Open / Delete.
+            const std::size_t shown = count - first_visible < 8 ? count - first_visible : 8;
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            for (std::size_t row = 0; row < shown; ++row) {
+                const std::size_t row_y = frame.y + 158 + row * 32;
+                if (!in_rect(cx, cy, frame.x + 40, row_y - 4, frame.width - (count > 8 ? 108 : 80), 28)) continue;
+                selected = first_visible + row;
+                static const char* const items[] = {"OPEN", "DELETE"};
+                const int choice = context_menu(cx, cy, items, 2);
+                if (choice == 0) character = '\n';
+                else if (choice == 1) character = 'd';
+                break;
+            }
+            if (!character) continue;
+        } else if (scancode == input::SC_MOUSE_RIGHT) {
             continue;
         }
         if (is_close_click(frame, scancode)) return;
@@ -1501,7 +1592,7 @@ void draw_wifi() {
                 surface::draw_text(frame.x + 100, frame.y + frame.height - 25,
                                    "NO DISK - NOT SAVED", CORAL, 1);
         }
-        surface::present();
+        present_frame(frame);
 
         const UiEvent event = wait_ui_event();
         bool escape = false;
@@ -1661,7 +1752,7 @@ void draw_settings() {
         surface::draw_text(frame.x + 54, frame.y + 312, status, MUTED, 1);
         surface::draw_text(frame.x + 54, frame.y + 356,
                            "THE THEME APPLIES WHEN YOU RETURN TO THE DESKTOP", MUTED, 1);
-        surface::present();
+        present_frame(frame);
 
         const UiEvent event = wait_ui_event();
         char choice = 0;
@@ -1789,7 +1880,7 @@ void term_draw(const AppFrame& frame, const char* input_text,
     } else {
         surface::draw_text(frame.x + 24, y, prompt + prompt_len - columns, green, 1, font);
     }
-    surface::present();
+    present_frame(frame);
 }
 void draw_terminal() {
     term_app_open = true;
@@ -1899,8 +1990,8 @@ void draw_about() {
         surface::draw_text(frame.x + 40, frame.y + 130, "ZANOP DESKTOP OS", {12, 24, 36}, 2);
         surface::draw_text(frame.x + 40, frame.y + 170, "BUILD CHICAGO (C++)", MUTED, 1);
         surface::draw_text(frame.x + 40, frame.y + 196, "SETTINGS HOLDS THE THEME AND WI-FI.", MUTED, 1);
-        surface::present();
-        std::uint8_t code = input::read_scancode();
+        present_frame(frame);
+        std::uint8_t code = read_press();
         if (code == 0x01 || is_close_click(frame, code)) return;
     }
 }

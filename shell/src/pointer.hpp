@@ -24,6 +24,7 @@ inline int cursor_y = 0;
 inline int shown_x = 0;         // where the pointer currently is on the display
 inline int shown_y = 0;
 inline bool left_down = false;  // last seen state of the left button
+inline bool right_down = false; // ... and of the right button
 inline bool enabled = true;     // false while a screen draws its own pointer
 inline bool compositing = false;
 enum class Shape { automatic, arrow, hand, text, grab, grabbing, resize, wait, forbidden };
@@ -135,11 +136,15 @@ inline bool service(int& click_x, int& click_y) {
     while (auto event = input::try_read_mouse_event()) {
         moved = true;
         if ((*event).wheel != 0) input::add_wheel((*event).wheel);
+        const bool right = ((*event).buttons & 0x02) != 0;
+        const bool right_pressed = right && !right_down;
+        right_down = right;
         if (apply(*event)) {
             clicked = true;
             click_x = cursor_x;
             click_y = cursor_y;
         }
+        if (right_pressed) input::add_right_click(cursor_x, cursor_y);
     }
     fx::px = cursor_x; fx::py = cursor_y; fx::pdown = left_down;
     if (moved) {

@@ -24,6 +24,11 @@ constexpr std::uint8_t SC_MOUSE_CLICK = 0xFE;
 constexpr std::uint8_t SC_WHEEL_UP = 0xFD;
 constexpr std::uint8_t SC_WHEEL_DOWN = 0xFC;
 
+// Pseudo-scancode for a press of the right mouse button; the position is in
+// last_click_x()/last_click_y() as for SC_MOUSE_CLICK. Screens that do not use
+// the right button ignore it.
+constexpr std::uint8_t SC_MOUSE_RIGHT = 0xFB;
+
 // The mouse sink is called whenever a screen waits for or polls the keyboard;
 // it moves the pointer and returns true (with the click position) on a click.
 using MouseSink = bool (*)(int& click_x, int& click_y);
@@ -45,6 +50,9 @@ struct MouseEvent {
 // Called by the mouse sink with the wheel movement of each packet; the notches
 // are handed out one at a time by read_scancode()/try_read_scancode().
 void add_wheel(int notches);
+
+// Called by the mouse sink when the right button is pressed at (x, y).
+void add_right_click(int x, int y);
 
 // Arrow keys arrive as an 0xE0 prefix byte followed by a second scancode (see
 // arrow_keys.hpp). Pass EVERY scancode a screen reads to this, in order; it
