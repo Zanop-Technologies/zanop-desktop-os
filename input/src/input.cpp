@@ -13,6 +13,18 @@ bool pending_right = false;
 int right_x = 0;
 int right_y = 0;
 
+bool ctrl_is_down = false;
+
+// The next keyboard scancode, remembering whether Ctrl is held.
+std::optional<std::uint8_t> keyboard_event() {
+    auto code = Drivers::Keyboard::try_read_scancode();
+    if (code) {
+        if (*code == 0x1D) ctrl_is_down = true;        // Ctrl pressed
+        else if (*code == 0x9D) ctrl_is_down = false;  // Ctrl released
+    }
+    return code;
+}
+
 bool poll_mouse() {
     return mouse_sink != nullptr && mouse_sink(click_x, click_y);
 }
@@ -52,7 +64,7 @@ int last_click_y() { return click_y; }
 
 std::uint8_t read_scancode() {
     while (true) {
-        if (auto code = Drivers::Keyboard::try_read_scancode()) return *code;
+        if (auto code = keyboard_event()) return *code;
         if (poll_mouse()) return SC_MOUSE_CLICK;
         if (auto right = take_right()) return right;
         if (auto wheel = take_wheel()) return wheel;
@@ -61,15 +73,29 @@ std::uint8_t read_scancode() {
 }
 
 std::optional<std::uint8_t> try_read_scancode() {
-    if (auto code = Drivers::Keyboard::try_read_scancode()) return code;
+    if (auto code = keyboard_event()) return code;
     if (poll_mouse()) return SC_MOUSE_CLICK;
     if (auto right = take_right()) return right;
     if (auto wheel = take_wheel()) return wheel;
     return std::nullopt;
 }
 
+bool ctrl_held() { return ctrl_is_down; }
+
 std::optional<char> scancode_to_ascii(std::uint8_t code) {
-    return Drivers::Keyboard::scancode_to_ascii(code);
+    const auto ch = Drivers::Keyboard::scancode_to_ascii(code);
+    if (ch && ctrl_is_down) {
+        const char c = *ch;
+        const bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (letter) {
+            const char lower = c >= 'a' ? c : static_cast<char>(c - 'A' + 'a');
+            if (lower == 'c') return KEY_COPY;
+            if (lower == 'v') return KEY_PASTE;
+            if (lower == 'x') return KEY_CUT;
+            return std::nullopt;
+        }
+    }
+    return ch;
 }
 
 std::optional<ArrowKey> decode_arrow_key(std::uint8_t scancode) {

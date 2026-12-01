@@ -363,6 +363,31 @@ bool evaluate(const char* expression, char* result, std::size_t capacity) {
     return true;
 }
 
+// What a paste puts into a text box: copied text; a copied file's contents when
+// `file_contents` is set; otherwise the path of a copied file or folder.
+const char* clipboard_as_text(bool file_contents) {
+    using namespace clipboard;
+    if (current.kind == Kind::Text) return current.text;
+    if (current.kind != Kind::Entry) return "";
+    if (file_contents && !current.is_directory) {
+        const char* content = FS::read_file(current.path);
+        return content != nullptr ? content : "";
+    }
+    return current.path;
+}
+
+// Pastes into the calculator's expression; only 0-9 + - * / are kept.
+void calc_paste(char* expression, std::size_t capacity) {
+    if (clipboard::current.kind == clipboard::Kind::Entry && clipboard::current.is_directory) return;
+    const char* source = clipboard_as_text(true);
+    std::size_t length = text_length(expression);
+    for (std::size_t i = 0; source[i] != '\0' && length + 1 < capacity; ++i) {
+        const char c = source[i];
+        if ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '*' || c == '/') expression[length++] = c;
+    }
+    expression[length] = '\0';
+}
+
 void draw_calculator() {
     char expression[32];
     char result[32];
@@ -413,10 +438,7 @@ void draw_calculator() {
             std::size_t n = 0;
             if (expression[0]) { labels[n] = "COPY EXPRESSION"; actions[n++] = C_EXPR; }
             if (has_result && result[0] != 'E') { labels[n] = "COPY RESULT"; actions[n++] = C_RESULT; }
-            if (clipboard::has_contents() &&
-                !(clipboard::current.kind == clipboard::Kind::Entry && clipboard::current.is_directory)) {
-                labels[n] = "PASTE"; actions[n++] = C_PASTE;
-            }
+            if (clipboard::has_contents()) { labels[n] = "PASTE"; actions[n++] = C_PASTE; }
             if (expression[0]) { labels[n] = "CLEAR"; actions[n++] = C_CLEAR; }
             if (n == 0) continue;
             const int choice = context_menu(input::last_click_x(), input::last_click_y(), labels, n);
@@ -427,18 +449,7 @@ void draw_calculator() {
                 clear_text(expression, sizeof(expression));
                 has_result = false;
             } else {
-                const char* source = clipboard::current.text;
-                if (clipboard::current.kind == clipboard::Kind::Entry) {
-                    source = FS::read_file(clipboard::current.path);
-                    if (source == nullptr) source = "";
-                }
-                std::size_t length = text_length(expression);
-                for (std::size_t i = 0; source[i] != '\0' && length < sizeof(expression) - 1; ++i) {
-                    const char c = source[i];
-                    if ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '*' || c == '/')
-                        expression[length++] = c;
-                }
-                expression[length] = '\0';
+                calc_paste(expression, sizeof(expression));
                 has_result = false;
             }
             continue;
@@ -467,6 +478,22 @@ void draw_calculator() {
             character = input::scancode_to_ascii(code);
         }
         if (!character) continue;
+        if (*character == input::KEY_COPY || *character == input::KEY_CUT) {
+            // Ctrl+C copies the answer (or what is typed); Ctrl+X cuts what is typed.
+            if (*character == input::KEY_COPY && has_result && result[0] != 'E')
+                clipboard::set_text(result, text_length(result));
+            else if (expression[0]) clipboard::set_text(expression, text_length(expression));
+            if (*character == input::KEY_CUT && expression[0]) {
+                clear_text(expression, sizeof(expression));
+                has_result = false;
+            }
+            continue;
+        }
+        if (*character == input::KEY_PASTE) {
+            calc_paste(expression, sizeof(expression));
+            has_result = false;
+            continue;
+        }
         if (*character == '\n') {
             has_result = evaluate(expression, result, sizeof(result));
             if (!has_result) {
@@ -581,6 +608,22 @@ bool notes_prompt_name(const char* title, char* name, std::size_t capacity,
         }
         if (!character) continue;
         error = nullptr;
+        if (*character == input::KEY_COPY || *character == input::KEY_CUT) {
+            clipboard::set_text(name, length);
+            if (*character == input::KEY_CUT) clear_text(name, capacity);
+            continue;
+        }
+        if (*character == input::KEY_PASTE) {
+            const char* source = clipboard::current.kind == clipboard::Kind::Entry
+                ? clipboard::base_name(clipboard::current.path) : clipboard_as_text(false);
+            std::size_t at = length;
+            for (std::size_t i = 0; source[i] != '\0' && at < notes_files::MAX_BASE && at + 1 < capacity; ++i) {
+                if (source[i] == '.' && clipboard::current.kind == clipboard::Kind::Entry) break;  // leave off ".TXT"
+                if (notes_files::valid_char(source[i])) name[at++] = source[i];
+            }
+            name[at] = '\0';
+            continue;
+        }
         if (*character == '\n') {
             if (!notes_files::valid_base_name(name)) {
                 error = length == 0 ? "TYPE A NAME FIRST" : "ONLY LETTERS, NUMBERS, - AND _";
@@ -784,9 +827,7 @@ const char* notes_edit(const char* file_name, bool is_new) {
             int actions[4];
             std::size_t n = 0;
             if (length > 0) { labels[n] = "COPY ALL"; actions[n++] = E_COPY; }
-            const bool pasteable = clipboard::has_contents() &&
-                !(clipboard::current.kind == clipboard::Kind::Entry && clipboard::current.is_directory);
-            if (pasteable) { labels[n] = "PASTE"; actions[n++] = E_PASTE; }
+            if (clipboard::has_contents()) { labels[n] = "PASTE"; actions[n++] = E_PASTE; }
             if (length > 0) { labels[n] = "CLEAR"; actions[n++] = E_CLEAR; }
             labels[n] = "SAVE"; actions[n++] = E_SAVE;
             const int choice = context_menu(input::last_click_x(), input::last_click_y(), labels, n);
@@ -804,11 +845,7 @@ const char* notes_edit(const char* file_name, bool is_new) {
             }
             if (actions[choice] == E_PASTE) {
                 // Text is added as typed; a copied .txt file adds its contents.
-                const char* source = clipboard::current.text;
-                if (clipboard::current.kind == clipboard::Kind::Entry) {
-                    source = FS::read_file(clipboard::current.path);
-                    if (source == nullptr) source = "";
-                }
+                const char* source = clipboard_as_text(true);
                 for (std::size_t i = 0; source[i] != '\0' && length < sizeof(note) - 1; ++i) {
                     if (source[i] == '\n' || source[i] >= 32) note[length++] = source[i];
                 }
@@ -833,6 +870,21 @@ const char* notes_edit(const char* file_name, bool is_new) {
         }
         auto character = input::scancode_to_ascii(code);
         if (!character) continue;
+        if (*character == input::KEY_COPY || *character == input::KEY_CUT) {
+            // Ctrl+C copies the whole note; Ctrl+X cuts it.
+            note[length] = '\0';
+            clipboard::set_text(note, length);
+            if (*character == input::KEY_CUT) { length = 0; note[0] = '\0'; to_bottom = true; }
+            continue;
+        }
+        if (*character == input::KEY_PASTE) {
+            const char* source = clipboard_as_text(true);
+            for (std::size_t i = 0; source[i] != '\0' && length < sizeof(note) - 1; ++i)
+                if (source[i] == '\n' || source[i] >= 32) note[length++] = source[i];
+            note[length] = '\0';
+            to_bottom = true;
+            continue;
+        }
         to_bottom = true;
         if (*character == '\b') {
             if (length > 0) note[--length] = '\0';
@@ -981,7 +1033,7 @@ void draw_notes() {
                             char path[48];
                             notes_path(path, sizeof(path), list.names[selected]);
                             status = clipboard::set_entry(path, false)
-                                ? "COPIED - RIGHT-CLICK AND CHOOSE PASTE" : "!COULD NOT COPY THAT";
+                                ? "COPIED - CTRL+V OR RIGHT-CLICK TO PASTE" : "!COULD NOT COPY THAT";
                             break;
                         }
                         default:
@@ -1004,6 +1056,26 @@ void draw_notes() {
         }
         if (!character) continue;
         const char key = *character;
+        if (key == input::KEY_COPY || key == input::KEY_PASTE) {
+            // Ctrl+C copies the selected note; Ctrl+V pastes a note or some text.
+            if (confirming_delete) continue;
+            if (key == input::KEY_COPY) {
+                if (list.count == 0) { status = "!NO NOTE SELECTED"; continue; }
+                char path[48];
+                notes_path(path, sizeof(path), list.names[selected]);
+                status = clipboard::set_entry(path, false)
+                    ? "COPIED - CTRL+V OR RIGHT-CLICK TO PASTE" : "!COULD NOT COPY THAT";
+            } else if (list.count >= NOTES_MAX) {
+                status = "!TOO MANY NOTES (32 AT MOST)";
+            } else if (!clipboard::has_contents()) {
+                status = "!NOTHING TO PASTE";
+            } else if (!notes_can_paste()) {
+                status = "!ONLY NOTES (.TXT) AND TEXT CAN GO HERE";
+            } else {
+                status = paste_into(NOTES_DIR);
+            }
+            continue;
+        }
         if (confirming_delete) {
             if ((key == 'y' || key == 'Y') && list.count > 0) {
                 char path[48];
@@ -1427,6 +1499,20 @@ bool files_prompt_name(const char* title, const char* suffix, char* name,
         }
         if (!character) continue;
         error = nullptr;
+        if (*character == input::KEY_COPY || *character == input::KEY_CUT) {
+            clipboard::set_text(name, length);
+            if (*character == input::KEY_CUT) clear_text(name, capacity);
+            continue;
+        }
+        if (*character == input::KEY_PASTE) {
+            const char* source = clipboard::current.kind == clipboard::Kind::Entry
+                ? clipboard::base_name(clipboard::current.path) : clipboard_as_text(false);
+            std::size_t at = length;
+            for (std::size_t i = 0; source[i] != '\0' && at + suffix_length + 1 < capacity && at + suffix_length < 24; ++i)
+                if (clipboard::valid_name_char(source[i])) name[at++] = source[i];
+            name[at] = '\0';
+            continue;
+        }
         if (*character == '\n') {
             char full[48];
             std::size_t n = 0;
@@ -1470,7 +1556,7 @@ const char* run_file_action(FileAction action, const char* dir,
     if (action == FA_PASTE) return paste_into(dir);
     if (action == FA_COPY) {
         return entry && clipboard::set_entry(entry_path, entry->is_directory)
-            ? "COPIED - RIGHT-CLICK AND CHOOSE PASTE" : "!COULD NOT COPY THAT";
+            ? "COPIED - CTRL+V OR RIGHT-CLICK TO PASTE" : "!COULD NOT COPY THAT";
     }
     if (action == FA_DELETE) return entry ? delete_entry(*entry, entry_path) : "!NOTHING SELECTED";
     if (is_system_path(dir) || (action == FA_RENAME && entry && is_system_path(entry_path)))
@@ -1727,6 +1813,17 @@ void draw_file_manager() {
             }
         }
         if (!character) continue;
+        if (*character == input::KEY_COPY || *character == input::KEY_PASTE) {
+            // Ctrl+C copies the selected file or folder; Ctrl+V pastes into this folder.
+            FS::DirectoryEntry entry{};
+            char entry_path[48] = {};
+            const bool have_entry = !previewing && count > 0 &&
+                FS::directory_entry(current_directory, selected, entry) &&
+                append_path(entry_path, sizeof(entry_path), current_directory, entry.name);
+            status_message = run_file_action(*character == input::KEY_COPY ? FA_COPY : FA_PASTE,
+                                             current_directory, have_entry ? &entry : nullptr, entry_path);
+            continue;
+        }
         if (previewing) {
             if (*character == '\n' || *character == '\b') previewing = false;
             continue;
@@ -2097,6 +2194,11 @@ void draw_wifi() {
                 mode = WifiMode::List;
                 password_len = 0;
                 password[0] = '\0';
+            } else if (c == input::KEY_PASTE) {
+                const char* source = clipboard_as_text(false);
+                for (std::size_t i = 0; source[i] != '\0' && password_len < wifi::MAX_PASSPHRASE; ++i)
+                    if (source[i] >= 32 && source[i] <= 126) password[password_len++] = source[i];
+                password[password_len] = '\0';
             } else if (c >= 32 && password_len < wifi::MAX_PASSPHRASE) {
                 password[password_len++] = c;
                 password[password_len] = '\0';
@@ -2291,6 +2393,17 @@ bool term_copy_output() {
     return clipboard::set_text(buffer, n);
 }
 
+// Types the clipboard into the command line: text as it is (new lines become
+// spaces), or the path of a copied file or folder.
+void term_paste_into(char* input_text, std::size_t& input_len, std::size_t capacity) {
+    const char* source = clipboard_as_text(false);
+    for (std::size_t i = 0; source[i] != '\0' && input_len + 1 < capacity; ++i) {
+        const char c = source[i] == '\n' ? ' ' : source[i];
+        if (c >= 32 && c <= 126) input_text[input_len++] = c;
+    }
+    input_text[input_len] = '\0';
+}
+
 void term_draw(const AppFrame& frame, const char* input_text,
                const char* prompt) {
     if (frame.width <= 48 || frame.height <= 100) return;
@@ -2436,13 +2549,7 @@ void draw_terminal() {
                 else {
                     // Text is typed in as it is (new lines become spaces); a copied
                     // file or folder pastes its path.
-                    const char* source = clipboard::current.kind == clipboard::Kind::Entry
-                        ? clipboard::current.path : clipboard::current.text;
-                    for (std::size_t i = 0; source[i] != '\0' && input_len + 1 < sizeof(input_text); ++i) {
-                        const char c = source[i] == '\n' ? ' ' : source[i];
-                        if (c >= 32 && c <= 126) input_text[input_len++] = c;
-                    }
-                    input_text[input_len] = '\0';
+                    term_paste_into(input_text, input_len, sizeof(input_text));
                     term_back = 0;
                 }
             }
@@ -2458,6 +2565,19 @@ void draw_terminal() {
         }
         auto character = input::scancode_to_ascii(scancode);
         if (!character) continue;
+        if (*character == input::KEY_COPY || *character == input::KEY_CUT || *character == input::KEY_PASTE) {
+            // Ctrl+C copies the command being typed (or the latest output when
+            // there is none); Ctrl+X cuts the command; Ctrl+V pastes into it.
+            if (*character == input::KEY_PASTE) term_paste_into(input_text, input_len, sizeof(input_text));
+            else {
+                if (input_len > 0) clipboard::set_text(input_text, input_len);
+                else if (*character == input::KEY_COPY) term_copy_output();
+                if (*character == input::KEY_CUT) { for (std::size_t i = 0; i <= input_len; ++i) input_text[i] = '\0'; input_len = 0; }
+            }
+            term_back = 0;
+            term_draw(frame, input_text, prompt);
+            continue;
+        }
         if (term_back != 0) {            // any typing jumps back to the bottom
             term_back = 0;
             term_draw(frame, input_text, prompt);
@@ -2650,6 +2770,15 @@ void desktop_run_pending() {
         FS::directory_entry(DESKTOP_DIR, static_cast<std::size_t>(g_pending_hit), entry) &&
         append_path(entry_path, sizeof(entry_path), DESKTOP_DIR, entry.name);
     g_desktop_notice = run_file_action(action, DESKTOP_DIR, have_entry ? &entry : nullptr, entry_path);
+}
+
+// Ctrl+V on the desktop: pastes into the desktop folder.
+void desktop_paste() {
+    g_menu_limited = false;
+    if (!FS::is_directory(DESKTOP_DIR)) FS::create_directory(DESKTOP_DIR);
+    if (!clipboard::has_contents()) g_desktop_notice = "!NOTHING TO PASTE";
+    else if (desktop_count() >= DESKTOP_MAX) g_desktop_notice = "!DESKTOP IS FULL (12 ITEMS)";
+    else g_desktop_notice = paste_into(DESKTOP_DIR);
 }
 
 // Shows the result of the last desktop action for a moment.

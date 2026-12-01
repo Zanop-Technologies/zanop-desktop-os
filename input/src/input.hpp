@@ -36,6 +36,16 @@ void set_mouse_sink(MouseSink sink);
 int last_click_x();
 int last_click_y();
 
+// Ctrl+C, Ctrl+V and Ctrl+X: while Ctrl is held, scancode_to_ascii() returns
+// these control codes instead of the letter (as terminals do), so every text
+// screen can offer copy, paste and cut. Other Ctrl+letter combinations return
+// nothing. Ctrl is tracked from the scancodes read by read_scancode() and
+// try_read_scancode().
+constexpr char KEY_COPY = 3;
+constexpr char KEY_PASTE = 22;
+constexpr char KEY_CUT = 24;
+bool ctrl_held();
+
 std::uint8_t read_scancode();                    // blocks until a key event or a click
 std::optional<std::uint8_t> try_read_scancode();  // non-blocking
 std::optional<char> scancode_to_ascii(std::uint8_t code);

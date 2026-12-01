@@ -10,6 +10,7 @@ void draw_desktop_items();
 bool desktop_open_at(int x, int y);
 bool desktop_right_click(int x, int y);
 void desktop_run_pending();
+void desktop_paste();
 void desktop_show_notice();
 
 } // namespace desktop_shell

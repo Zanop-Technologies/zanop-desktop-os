@@ -276,6 +276,15 @@ void run() {
                 launch_app("terminal", menu_open, menu);
                 continue;
             }
+            // Ctrl+V pastes what was copied onto the desktop.
+            const auto ascii = input::scancode_to_ascii(sc);
+            if (ascii && *ascii == input::KEY_PASTE && !menu_open && g_dropdown == menubar::NONE) {
+                desktop_paste();
+                redraw(menu_open, &menu);
+                desktop_show_notice();
+                redraw(menu_open, &menu);
+                continue;
+            }
             // Any keypress acknowledges the "install shortcut may be removed"
             // banner; it never comes back on later boots.
             if (removal_notice_visible()) {
@@ -292,7 +301,7 @@ void run() {
                 g_dropdown = menubar::NONE;
                 redraw(menu_open, &menu);
             } else if (menu_open) {
-                if (auto ascii = input::scancode_to_ascii(sc)) {
+                if (ascii) {
                     if (const char* app = app_for_key(*ascii)) {
                         launch_app(app, menu_open, menu);
                     }
