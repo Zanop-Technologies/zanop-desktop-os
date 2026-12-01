@@ -101,6 +101,12 @@ bool in_rect(int px, int py, std::size_t x, std::size_t y, std::size_t w, std::s
            py >= static_cast<int>(y) && py < static_cast<int>(y + h);
 }
 
+// The window pop-up menus must stay inside (the desktop turns this off).
+// Without it a menu near the window's edge would leave a piece of itself on
+// the screen, because apps only repaint their own window.
+bool g_menu_limited = false;
+std::size_t g_menu_left = 0, g_menu_top = 0, g_menu_right = 0, g_menu_bottom = 0;
+
 AppFrame draw_frame(const char* title, const char* subtitle, bool dark_theme = false) {
     const std::size_t screen_width = surface::pixel_width();
     const std::size_t screen_height = surface::pixel_height();
@@ -109,6 +115,11 @@ AppFrame draw_frame(const char* title, const char* subtitle, bool dark_theme = f
     const std::size_t height = screen_height > 520 ? 440
         : (screen_height > 112 ? screen_height - 112 : screen_height);
     AppFrame frame{(screen_width - width) / 2, (screen_height - height) / 2, width, height};
+    g_menu_limited = true;
+    g_menu_left = frame.x;
+    g_menu_top = frame.y;
+    g_menu_right = frame.x + frame.width;
+    g_menu_bottom = frame.y + frame.height;
     fx::clear();                                   // a fresh screen: re-register what is clickable
     fx::add(frame.x + frame.width - 46, frame.y + 8, 40, 40);   // close square
 
@@ -196,10 +207,24 @@ int context_menu(int at_x, int at_y, const char* const* labels, std::size_t coun
     constexpr std::size_t ITEM_H = 26;
     constexpr std::size_t WIDTH = 120;
     const std::size_t height = count * ITEM_H;
+    const std::size_t hot_before = fx::hot_count;   // the menu's hover areas go away with it
+    auto forget_menu = [&]() {
+        fx::hot_count = hot_before;
+        if (fx::cur >= static_cast<int>(hot_before)) fx::cur = -1;
+    };
     std::size_t x = at_x > 0 ? static_cast<std::size_t>(at_x) : 0;
     std::size_t y = at_y > 0 ? static_cast<std::size_t>(at_y) : 0;
     if (x + WIDTH + 6 > surface::pixel_width()) x = surface::pixel_width() - WIDTH - 6;
     if (y + height + 6 > surface::pixel_height()) y = surface::pixel_height() - height - 6;
+    if (g_menu_limited) {
+        // Keep clear of the window's outer 12 pixels (frame and shadow), which
+        // apps do not repaint when the menu closes.
+        constexpr std::size_t MARGIN = 12;
+        if (x + WIDTH + MARGIN > g_menu_right) x = g_menu_right > WIDTH + MARGIN ? g_menu_right - WIDTH - MARGIN : 0;
+        if (y + height + MARGIN > g_menu_bottom) y = g_menu_bottom > height + MARGIN ? g_menu_bottom - height - MARGIN : 0;
+        if (x < g_menu_left + MARGIN) x = g_menu_left + MARGIN;
+        if (y < g_menu_top + 60) y = g_menu_top + 60;
+    }
     surface::fill_pixel_rect(x + 4, y + 4, WIDTH, height, {7, 16, 25});      // shadow
     surface::fill_pixel_rect(x - 2, y - 2, WIDTH + 4, height + 4, TEAL);     // border
     for (std::size_t i = 0; i < count; ++i) {
@@ -214,10 +239,11 @@ int context_menu(int at_x, int at_y, const char* const* labels, std::size_t coun
             const int cx = input::last_click_x();
             const int cy = input::last_click_y();
             for (std::size_t i = 0; i < count; ++i)
-                if (in_rect(cx, cy, x, y + i * ITEM_H, WIDTH, ITEM_H)) return static_cast<int>(i);
+                if (in_rect(cx, cy, x, y + i * ITEM_H, WIDTH, ITEM_H)) { forget_menu(); return static_cast<int>(i); }
+            forget_menu();
             return -1;
         }
-        if (code == input::SC_MOUSE_RIGHT || code == 0x01) return -1;
+        if (code == input::SC_MOUSE_RIGHT || code == 0x01) { forget_menu(); return -1; }
     }
 }
 
@@ -2203,6 +2229,8 @@ std::size_t term_max_back = 0;   // largest useful term_back right now
 std::size_t term_rows_total = 0; // screen rows of history, after wrapping
 std::size_t term_rows_shown = 0; // history rows that fit above the prompt
 constexpr std::size_t TERM_BAR_W = 12;
+std::size_t term_view_skip = 0;     // wrapped rows above the first one showing
+std::size_t term_view_columns = 1;  // characters per row at the last draw
 
 void term_push_line(const char* text) {
     // A command's output can contain embedded newlines (e.g. cat of a file
@@ -2228,6 +2256,41 @@ void term_clear() {
     term_head = 0;
     term_used = 0;
 }
+// The output line shown on wrapped screen row `visual_row` (counted from the
+// top of the history), or nullptr past the end.
+const char* term_line_at(std::size_t visual_row) {
+    std::size_t seen = 0;
+    for (std::size_t r = 0; r < term_used; ++r) {
+        const auto row = (term_head + TERM_LINES - term_used + r) % TERM_LINES;
+        const auto len = text_length(term_lines[row]);
+        const std::size_t rows_here = len ? (len + term_view_columns - 1) / term_view_columns : 1;
+        if (visual_row < seen + rows_here) return term_lines[row];
+        seen += rows_here;
+    }
+    return nullptr;
+}
+
+// Copies the most recent output (as many whole lines as fit the clipboard).
+bool term_copy_output() {
+    char buffer[clipboard::TEXT_CAPACITY];
+    std::size_t count = 0, total = 0;
+    for (std::size_t k = 0; k < term_used; ++k) {
+        const auto row = (term_head + TERM_LINES - 1 - k) % TERM_LINES;
+        const std::size_t need = text_length(term_lines[row]) + (count ? 1 : 0);
+        if (total + need > clipboard::TEXT_CAPACITY - 1) break;
+        total += need;
+        ++count;
+    }
+    std::size_t n = 0;
+    for (std::size_t j = count; j > 0; --j) {
+        const auto row = (term_head + TERM_LINES - j) % TERM_LINES;
+        if (n) buffer[n++] = '\n';
+        for (std::size_t i = 0; term_lines[row][i] != '\0'; ++i) buffer[n++] = term_lines[row][i];
+    }
+    buffer[n] = '\0';
+    return clipboard::set_text(buffer, n);
+}
+
 void term_draw(const AppFrame& frame, const char* input_text,
                const char* prompt) {
     if (frame.width <= 48 || frame.height <= 100) return;
@@ -2252,6 +2315,8 @@ void term_draw(const AppFrame& frame, const char* input_text,
     term_max_back = max_skip;
     term_rows_total = total;
     term_rows_shown = rows - 1;
+    term_view_skip = skip;
+    term_view_columns = columns;
     std::size_t seen = 0, y = frame.y + 76;
     for (std::size_t r = 0; r < term_used; ++r) {
         const auto row = (term_head + TERM_LINES - term_used + r) % TERM_LINES;
@@ -2341,6 +2406,47 @@ void draw_terminal() {
                 term_back = term_max_back - (skip > term_max_back ? term_max_back : skip);
                 term_draw(frame, input_text, prompt);
             }
+            continue;
+        }
+        if (scancode == input::SC_MOUSE_RIGHT) {
+            // Right-click: copy the line under the pointer, the latest output or
+            // the command being typed; paste into the command line; clear.
+            enum { T_LINE, T_OUTPUT, T_INPUT, T_PASTE, T_CLEAR };
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            const char* line = nullptr;
+            if (cy >= static_cast<int>(frame.y + 76) &&
+                (static_cast<std::size_t>(cy) - (frame.y + 76)) / 16 < term_rows_shown) {
+                line = term_line_at(term_view_skip + (static_cast<std::size_t>(cy) - (frame.y + 76)) / 16);
+            }
+            const char* labels[5];
+            int actions[5];
+            std::size_t n = 0;
+            if (line && line[0]) { labels[n] = "COPY LINE"; actions[n++] = T_LINE; }
+            if (term_used > 0) { labels[n] = "COPY OUTPUT"; actions[n++] = T_OUTPUT; }
+            if (input_len > 0) { labels[n] = "COPY COMMAND"; actions[n++] = T_INPUT; }
+            if (clipboard::has_contents()) { labels[n] = "PASTE"; actions[n++] = T_PASTE; }
+            labels[n] = "CLEAR SCREEN"; actions[n++] = T_CLEAR;
+            const int choice = context_menu(cx, cy, labels, n);
+            if (choice >= 0) {
+                if (actions[choice] == T_LINE) clipboard::set_text(line, text_length(line));
+                else if (actions[choice] == T_OUTPUT) term_copy_output();
+                else if (actions[choice] == T_INPUT) clipboard::set_text(input_text, input_len);
+                else if (actions[choice] == T_CLEAR) { term_clear(); term_back = 0; }
+                else {
+                    // Text is typed in as it is (new lines become spaces); a copied
+                    // file or folder pastes its path.
+                    const char* source = clipboard::current.kind == clipboard::Kind::Entry
+                        ? clipboard::current.path : clipboard::current.text;
+                    for (std::size_t i = 0; source[i] != '\0' && input_len + 1 < sizeof(input_text); ++i) {
+                        const char c = source[i] == '\n' ? ' ' : source[i];
+                        if (c >= 32 && c <= 126) input_text[input_len++] = c;
+                    }
+                    input_text[input_len] = '\0';
+                    term_back = 0;
+                }
+            }
+            term_draw(frame, input_text, prompt);
             continue;
         }
         if (auto arrow = input::decode_arrow_key(scancode)) {
@@ -2498,6 +2604,7 @@ bool desktop_open_at(int px, int py) {
 // caller repaints the desktop and then calls desktop_run_pending().
 bool desktop_right_click(int px, int py) {
     g_pending = -1;
+    g_menu_limited = false;
     if (!FS::is_directory(DESKTOP_DIR)) FS::create_directory(DESKTOP_DIR);
     const int hit = desktop_item_at(px, py);
     FS::DirectoryEntry entry{};
