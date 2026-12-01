@@ -7,6 +7,7 @@
 #include "scrollbar.hpp"
 #include "wifi.hpp"
 #include "notes_files.hpp"
+#include "clipboard.hpp"
 #include "../../compositor/src/surface.hpp"
 #include "../../input/src/input.hpp"
 #include "../../login/src/login_screen.hpp"
@@ -1110,6 +1111,188 @@ void draw_snake() {
     }
 }
 
+// -- file operations for the Files app: new, copy, paste, rename -------------
+constexpr std::size_t COPY_BUFFER = 4096;      // largest file that can be copied
+std::uint8_t copy_buffer[COPY_BUFFER];
+
+// True if `dir` holds an entry called `name` (a file or a folder).
+bool entry_exists(const char* dir, const char* name) {
+    const std::size_t count = FS::directory_entry_count(dir);
+    for (std::size_t i = 0; i < count; ++i) {
+        FS::DirectoryEntry entry{};
+        if (!FS::directory_entry(dir, i, entry)) continue;
+        std::size_t k = 0;
+        while (entry.name[k] != '\0' && entry.name[k] == name[k]) ++k;
+        if (entry.name[k] == '\0' && name[k] == '\0') return true;
+    }
+    return false;
+}
+
+// Copies one file's contents. With a disk the bytes are copied exactly; without
+// one the files are text kept in memory.
+bool copy_file_contents(const char* source, const char* target) {
+    if (FS::is_mounted()) {
+        std::size_t size = 0;
+        if (!FS::read_file(source, copy_buffer, COPY_BUFFER, size)) return false;
+        return FS::write_file(target, copy_buffer, size);
+    }
+    // The in-memory read returns nothing for an empty file; that is not an error.
+    const char* content = FS::read_file(source);
+    return FS::create_file(target, content != nullptr ? content : "");
+}
+
+// True if the file or folder at `path` exists.
+bool path_exists(const char* path) {
+    char parent[48];
+    std::size_t n = 0;
+    for (; path[n] != '\0' && n + 1 < sizeof(parent); ++n) parent[n] = path[n];
+    parent[n] = '\0';
+    move_to_parent(parent);
+    return entry_exists(parent, clipboard::base_name(path));
+}
+
+// Copies a file or a whole folder (with everything inside it).
+bool copy_tree(const char* source, const char* target, int depth) {
+    if (!FS::is_directory(source)) return copy_file_contents(source, target);
+    if (depth > 5 || !FS::create_directory(target)) return false;
+    bool all_ok = true;
+    const std::size_t count = FS::directory_entry_count(source);
+    for (std::size_t i = 0; i < count; ++i) {
+        FS::DirectoryEntry entry{};
+        char from[48];
+        char to[48];
+        if (!FS::directory_entry(source, i, entry) ||
+            !append_path(from, sizeof(from), source, entry.name) ||
+            !append_path(to, sizeof(to), target, entry.name) ||
+            !copy_tree(from, to, depth + 1)) all_ok = false;
+    }
+    return all_ok;
+}
+
+// Deletes a file, or a folder with everything inside it.
+bool remove_tree(const char* path, int depth) {
+    if (!FS::is_directory(path)) return FS::remove_file(path);
+    if (depth > 5) return false;
+    for (std::size_t guard = 0; guard < 256; ++guard) {
+        if (FS::directory_entry_count(path) == 0) break;
+        FS::DirectoryEntry entry{};
+        char child[48];
+        if (!FS::directory_entry(path, 0, entry) ||
+            !append_path(child, sizeof(child), path, entry.name) ||
+            !remove_tree(child, depth + 1)) return false;
+    }
+    return FS::remove_directory(path);
+}
+
+// Pastes what is on the clipboard into `dir`; returns a status message (a
+// leading '!' marks an error).
+const char* paste_into(const char* dir) {
+    using namespace clipboard;
+    if (!has_contents()) return "!NOTHING TO PASTE";
+    if (is_system_path(dir)) return "!SYSTEM FOLDER PROTECTED";
+    char target[48];
+    char name[48];
+    if (current.kind == Kind::Text) {
+        // Text becomes a new document.
+        const char base[] = "PASTED.TXT";
+        for (unsigned n = 1; n < 100; ++n) {
+            if (n == 1) {
+                for (std::size_t i = 0; i <= sizeof(base) - 1; ++i) name[i] = base[i];
+            } else if (!copy_name(base, n - 1, name, sizeof(name))) {
+                return "!NAME TOO LONG";
+            }
+            if (!entry_exists(dir, name)) break;
+        }
+        if (!append_path(target, sizeof(target), dir, name)) return "!PATH TOO LONG";
+        return FS::create_file(target, current.text) ? "PASTED AS A NEW DOCUMENT" : "!COULD NOT PASTE";
+    }
+    const char* source_name = base_name(current.path);
+    if (current.is_directory && is_inside(dir, current.path)) return "!CANNOT PASTE A FOLDER INTO ITSELF";
+    unsigned n = 0;
+    do {
+        ++n;
+        if (n == 1) {
+            std::size_t i = 0;
+            for (; source_name[i] != '\0' && i + 1 < sizeof(name); ++i) name[i] = source_name[i];
+            name[i] = '\0';
+        } else if (!copy_name(source_name, n - 1, name, sizeof(name))) {
+            return "!NAME TOO LONG";
+        }
+    } while (entry_exists(dir, name) && n < 99);
+    if (entry_exists(dir, name)) return "!TOO MANY COPIES";
+    if (!append_path(target, sizeof(target), dir, name)) return "!PATH TOO LONG";
+    if (!path_exists(current.path)) return "!THE COPIED ITEM IS GONE";
+    if (!FS::is_directory(current.path) && FS::is_mounted()) {
+        std::size_t size = 0;
+        if (FS::file_size(current.path, size) && size > COPY_BUFFER)
+            return "!FILE TOO BIG TO COPY (4096 BYTES AT MOST)";
+    }
+    if (!copy_tree(current.path, target, 0)) {
+        remove_tree(target, 0);                       // do not leave half a copy
+        return "!COULD NOT COPY (TOO BIG OR NO SPACE)";
+    }
+    return n == 1 ? "PASTED" : "PASTED AS A COPY";
+}
+
+// Asks for a name for a new or renamed file or folder. `suffix` (e.g. ".TXT")
+// is added after what is typed. `keep` is a name that may be reused (rename).
+bool files_prompt_name(const char* title, const char* suffix, char* name,
+                       std::size_t capacity, const char* dir, const char* keep) {
+    const char* error = nullptr;
+    const std::size_t suffix_length = text_length(suffix);
+    while (true) {
+        AppFrame frame = draw_frame("FILES", title);
+        surface::fill_pixel_rect(frame.x + 28, frame.y + 112, frame.width - 56,
+                                 frame.height - 164, {250, 249, 239});
+        surface::draw_text(frame.x + 46, frame.y + 132, "NAME", MUTED, 1);
+        const std::size_t length = text_length(name);
+        surface::fill_pixel_rect(frame.x + 46, frame.y + 152, 330, 30, {218, 231, 233});
+        surface::draw_text(frame.x + 56, frame.y + 160, name, INK, 2);
+        surface::fill_pixel_rect(frame.x + 56 + length * 12, frame.y + 160, 2, 16, TEAL);
+        if (suffix_length) surface::draw_text(frame.x + 56 + length * 12 + 10, frame.y + 160, suffix, MUTED, 2);
+        surface::draw_text(frame.x + 46, frame.y + 206,
+                           "LETTERS, NUMBERS, - _ AND . ARE ALLOWED", MUTED, 1);
+        surface::draw_text(frame.x + 46, frame.y + 226, "ENTER OK   ESC CANCEL", MUTED, 1);
+        draw_button(frame.x + 46, frame.y + 256, 64, "OK");
+        draw_button(frame.x + 122, frame.y + 256, 88, "CANCEL");
+        if (error) surface::draw_text(frame.x + 46, frame.y + frame.height - 55, error, CORAL, 1);
+        present_frame(frame);
+
+        const std::uint8_t code = read_press();
+        if (code == 0x01 || is_close_click(frame, code)) return false;
+        std::optional<char> character;
+        if (code == input::SC_MOUSE_CLICK) {
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            if (in_rect(cx, cy, frame.x + 46, frame.y + 256, 64, 26)) character = '\n';
+            else if (in_rect(cx, cy, frame.x + 122, frame.y + 256, 88, 26)) return false;
+        } else {
+            character = input::scancode_to_ascii(code);
+        }
+        if (!character) continue;
+        error = nullptr;
+        if (*character == '\n') {
+            char full[48];
+            std::size_t n = 0;
+            for (; name[n] != '\0'; ++n) full[n] = name[n];
+            for (std::size_t i = 0; i <= suffix_length; ++i) full[n + i] = suffix[i];
+            if (length == 0) { error = "TYPE A NAME FIRST"; continue; }
+            if (!clipboard::valid_entry_name(full)) { error = "THAT NAME CANNOT BE USED"; continue; }
+            const bool same = keep && text_length(keep) == text_length(full) && [&] {
+                for (std::size_t i = 0; keep[i] != '\0'; ++i) if (keep[i] != full[i]) return false;
+                return true; }();
+            if (!same && entry_exists(dir, full)) { error = "SOMETHING WITH THAT NAME EXISTS"; continue; }
+            return true;
+        } else if (*character == '\b') {
+            if (length > 0) name[length - 1] = '\0';
+        } else if (clipboard::valid_name_char(*character) &&
+                   length + suffix_length + 1 < capacity && length + suffix_length < 24) {
+            name[length] = *character;
+            name[length + 1] = '\0';
+        }
+    }
+}
+
 void draw_file_manager() {
     std::size_t selected = 0;
     std::size_t first_visible = 0;
@@ -1151,8 +1334,11 @@ void draw_file_manager() {
             surface::draw_text(frame.x + 48, frame.y + 132,
                                "CLICK A ROW, THEN OPEN  (KEYS: ARROWS ENTER D ESC)", MUTED, 1);
             if (status_message != nullptr) {
+                // A leading '!' marks an error: shown in red, without the '!'.
+                const bool error = status_message[0] == '!' || status_message[0] == 'S';
                 surface::draw_text(frame.x + 48, frame.y + frame.height - 52,
-                                   status_message, status_message[0] == 'S' ? CORAL : TEAL, 1);
+                                   status_message[0] == '!' ? status_message + 1 : status_message,
+                                   error ? CORAL : TEAL, 1);
             }
         }
 
@@ -1238,19 +1424,98 @@ void draw_file_manager() {
             continue;
         }
         if (scancode == input::SC_MOUSE_RIGHT && !previewing) {
-            // Right-click on a row: select it and offer Open / Delete.
-            const std::size_t shown = count - first_visible < 8 ? count - first_visible : 8;
             const int cx = input::last_click_x();
             const int cy = input::last_click_y();
+            enum Action { OPEN, COPY, RENAME, DELETE, PASTE, NEW_FILE, NEW_FOLDER, NEW_DOCUMENT, REFRESH };
+            const char* labels[7];
+            Action actions[7];
+            std::size_t menu_count = 0;
+            const std::size_t shown = count - first_visible < 8 ? count - first_visible : 8;
+            bool on_row = false;
             for (std::size_t row = 0; row < shown; ++row) {
                 const std::size_t row_y = frame.y + 158 + row * 32;
                 if (!in_rect(cx, cy, frame.x + 40, row_y - 4, frame.width - (count > 8 ? 108 : 80), 28)) continue;
                 selected = first_visible + row;
-                static const char* const items[] = {"OPEN", "DELETE"};
-                const int choice = context_menu(cx, cy, items, 2);
-                if (choice == 0) character = '\n';
-                else if (choice == 1) character = 'd';
+                on_row = true;
                 break;
+            }
+            auto add_item = [&](const char* label, Action action) {
+                labels[menu_count] = label;
+                actions[menu_count++] = action;
+            };
+            if (on_row) {
+                add_item("OPEN", OPEN);
+                add_item("COPY", COPY);
+                add_item("RENAME", RENAME);
+                add_item("DELETE", DELETE);
+                if (clipboard::has_contents()) add_item("PASTE", PASTE);
+            } else if (in_rect(cx, cy, frame.x + 28, frame.y + 112, frame.width - 56, frame.height - 164)) {
+                add_item("NEW FILE", NEW_FILE);
+                add_item("NEW FOLDER", NEW_FOLDER);
+                add_item("NEW DOCUMENT", NEW_DOCUMENT);
+                add_item("REFRESH", REFRESH);
+                if (clipboard::has_contents()) add_item("PASTE", PASTE);
+            }
+            if (menu_count == 0) continue;
+            const int choice = context_menu(cx, cy, labels, menu_count);
+            if (choice < 0) continue;
+            const Action action = actions[choice];
+            FS::DirectoryEntry entry{};
+            char entry_path[48] = {};
+            const bool have_entry = on_row && count > 0 &&
+                FS::directory_entry(current_directory, selected, entry) &&
+                append_path(entry_path, sizeof(entry_path), current_directory, entry.name);
+            const bool protected_dir = is_system_path(current_directory);
+            if (action == OPEN) {
+                character = '\n';
+            } else if (action == DELETE) {
+                character = 'd';
+            } else if (action == COPY) {
+                status_message = have_entry && clipboard::set_entry(entry_path, entry.is_directory)
+                    ? "COPIED - RIGHT-CLICK AND CHOOSE PASTE" : "!COULD NOT COPY THAT";
+            } else if (action == REFRESH) {
+                status_message = "REFRESHED";
+            } else if (action == PASTE) {
+                status_message = paste_into(current_directory);
+            } else if (protected_dir || (action == RENAME && have_entry && is_system_path(entry_path))) {
+                status_message = "!SYSTEM FOLDER PROTECTED";
+            } else if (action == RENAME && have_entry) {
+                char name[48] = {};
+                for (std::size_t i = 0; entry.name[i] != '\0' && i < 24; ++i) name[i] = entry.name[i];
+                if (files_prompt_name("RENAME", "", name, sizeof(name), current_directory, entry.name)) {
+                    char new_path[48];
+                    if (!append_path(new_path, sizeof(new_path), current_directory, name)) {
+                        status_message = "!PATH TOO LONG";
+                    } else if (text_length(name) == text_length(entry.name) &&
+                               clipboard::is_inside(new_path, entry_path) &&
+                               text_length(new_path) == text_length(entry_path)) {
+                        status_message = "NAME NOT CHANGED";
+                    } else if (!copy_tree(entry_path, new_path, 0)) {
+                        remove_tree(new_path, 0);
+                        status_message = "!COULD NOT RENAME (TOO BIG OR NO SPACE)";
+                    } else if (!remove_tree(entry_path, 0)) {
+                        status_message = "!RENAMED, BUT THE OLD ONE COULD NOT BE REMOVED";
+                    } else {
+                        status_message = "RENAMED";
+                    }
+                }
+            } else if (action == NEW_FILE || action == NEW_FOLDER || action == NEW_DOCUMENT) {
+                char name[48] = {};
+                const char* suffix = action == NEW_DOCUMENT ? ".TXT" : "";
+                const char* title = action == NEW_FILE ? "NEW FILE"
+                                  : action == NEW_FOLDER ? "NEW FOLDER" : "NEW DOCUMENT";
+                if (files_prompt_name(title, suffix, name, sizeof(name), current_directory, nullptr)) {
+                    char full[48];
+                    std::size_t n = 0;
+                    for (; name[n] != '\0'; ++n) full[n] = name[n];
+                    for (std::size_t i = 0; i <= text_length(suffix); ++i) full[n + i] = suffix[i];
+                    char new_path[48];
+                    const bool ok = append_path(new_path, sizeof(new_path), current_directory, full) &&
+                        (action == NEW_FOLDER ? FS::create_directory(new_path) : FS::create_file(new_path, ""));
+                    status_message = !ok ? "!COULD NOT CREATE IT"
+                                   : action == NEW_FOLDER ? "FOLDER CREATED"
+                                   : action == NEW_DOCUMENT ? "DOCUMENT CREATED" : "FILE CREATED";
+                }
             }
             if (!character) continue;
         } else if (scancode == input::SC_MOUSE_RIGHT) {
