@@ -378,6 +378,45 @@ void draw_calculator() {
         present_frame(frame);
         std::uint8_t code = read_press();
         if (code == 0x01 || is_close_click(frame, code)) return;
+        if (code == input::SC_MOUSE_RIGHT) {
+            // Right-click: copy what is typed or the answer, paste numbers and
+            // signs, or clear. Only 0-9 + - * / are kept when pasting.
+            enum { C_EXPR, C_RESULT, C_PASTE, C_CLEAR };
+            const char* labels[4];
+            int actions[4];
+            std::size_t n = 0;
+            if (expression[0]) { labels[n] = "COPY EXPRESSION"; actions[n++] = C_EXPR; }
+            if (has_result && result[0] != 'E') { labels[n] = "COPY RESULT"; actions[n++] = C_RESULT; }
+            if (clipboard::has_contents() &&
+                !(clipboard::current.kind == clipboard::Kind::Entry && clipboard::current.is_directory)) {
+                labels[n] = "PASTE"; actions[n++] = C_PASTE;
+            }
+            if (expression[0]) { labels[n] = "CLEAR"; actions[n++] = C_CLEAR; }
+            if (n == 0) continue;
+            const int choice = context_menu(input::last_click_x(), input::last_click_y(), labels, n);
+            if (choice < 0) continue;
+            if (actions[choice] == C_EXPR) clipboard::set_text(expression, text_length(expression));
+            else if (actions[choice] == C_RESULT) clipboard::set_text(result, text_length(result));
+            else if (actions[choice] == C_CLEAR) {
+                clear_text(expression, sizeof(expression));
+                has_result = false;
+            } else {
+                const char* source = clipboard::current.text;
+                if (clipboard::current.kind == clipboard::Kind::Entry) {
+                    source = FS::read_file(clipboard::current.path);
+                    if (source == nullptr) source = "";
+                }
+                std::size_t length = text_length(expression);
+                for (std::size_t i = 0; source[i] != '\0' && length < sizeof(expression) - 1; ++i) {
+                    const char c = source[i];
+                    if ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '*' || c == '/')
+                        expression[length++] = c;
+                }
+                expression[length] = '\0';
+                has_result = false;
+            }
+            continue;
+        }
         std::optional<char> character;
         if (code == input::SC_MOUSE_CLICK) {
             const int cx = input::last_click_x();
