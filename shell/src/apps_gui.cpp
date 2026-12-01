@@ -453,6 +453,17 @@ void notes_migrate_legacy() {
     if (const char* old_note = FS::read_file("/note.txt")) FS::create_file("/home/DOCS/NOTE.TXT", old_note);
 }
 
+const char* paste_into(const char* dir);   // defined with the Files app below
+
+// True if what is on the clipboard can go into the notes folder: some text, or
+// a .txt file (folders and other files are not notes).
+bool notes_can_paste() {
+    using namespace clipboard;
+    if (current.kind == Kind::Text) return true;
+    return current.kind == Kind::Entry && !current.is_directory &&
+           notes_files::has_txt_extension(base_name(current.path));
+}
+
 void notes_load_list(NoteList& list) {
     list.count = 0;
     const std::size_t entries = FS::directory_entry_count(NOTES_DIR);
@@ -700,10 +711,52 @@ const char* notes_edit(const char* file_name, bool is_new) {
             else if (*arrow == input::ArrowKey::Down && view_first < last_first) ++view_first;
             continue;
         }
+        bool menu_save = false;
+        if (code == input::SC_MOUSE_RIGHT) {
+            // Right-click in the editor: copy the whole note, paste, clear or save.
+            enum { E_COPY, E_PASTE, E_CLEAR, E_SAVE };
+            const char* labels[4];
+            int actions[4];
+            std::size_t n = 0;
+            if (length > 0) { labels[n] = "COPY ALL"; actions[n++] = E_COPY; }
+            const bool pasteable = clipboard::has_contents() &&
+                !(clipboard::current.kind == clipboard::Kind::Entry && clipboard::current.is_directory);
+            if (pasteable) { labels[n] = "PASTE"; actions[n++] = E_PASTE; }
+            if (length > 0) { labels[n] = "CLEAR"; actions[n++] = E_CLEAR; }
+            labels[n] = "SAVE"; actions[n++] = E_SAVE;
+            const int choice = context_menu(input::last_click_x(), input::last_click_y(), labels, n);
+            if (choice < 0) continue;
+            if (actions[choice] == E_COPY) {
+                note[length] = '\0';
+                clipboard::set_text(note, length);
+                continue;
+            }
+            if (actions[choice] == E_CLEAR) {
+                length = 0;
+                note[0] = '\0';
+                to_bottom = true;
+                continue;
+            }
+            if (actions[choice] == E_PASTE) {
+                // Text is added as typed; a copied .txt file adds its contents.
+                const char* source = clipboard::current.text;
+                if (clipboard::current.kind == clipboard::Kind::Entry) {
+                    source = FS::read_file(clipboard::current.path);
+                    if (source == nullptr) source = "";
+                }
+                for (std::size_t i = 0; source[i] != '\0' && length < sizeof(note) - 1; ++i) {
+                    if (source[i] == '\n' || source[i] >= 32) note[length++] = source[i];
+                }
+                note[length] = '\0';
+                to_bottom = true;
+                continue;
+            }
+            menu_save = true;
+        }
         const bool save_clicked = code == input::SC_MOUSE_CLICK &&
             in_rect(input::last_click_x(), input::last_click_y(),
                     frame.x + frame.width - 110, frame.y + frame.height - 46, 80, 26);
-        if (code == 0x01 || is_close_click(frame, code) || save_clicked) {
+        if (code == 0x01 || is_close_click(frame, code) || save_clicked || menu_save) {
             note[length] = '\0';
             if (length == 0 && is_new) {
                 return "EMPTY NOTE NOT CREATED";       // nothing typed: do not leave an empty file
@@ -784,7 +837,9 @@ void draw_notes() {
             question[n] = '\0';
             surface::draw_text(frame.x + 48, frame.y + frame.height - 52, question, CORAL, 1);
         } else if (status) {
-            surface::draw_text(frame.x + 48, frame.y + frame.height - 52, status, TEAL, 1);
+            const bool is_error = status[0] == '!';
+            surface::draw_text(frame.x + 48, frame.y + frame.height - 52,
+                               is_error ? status + 1 : status, is_error ? CORAL : TEAL, 1);
         }
         present_frame(frame);
 
@@ -820,20 +875,56 @@ void draw_notes() {
                 }
             }
         } else if (code == input::SC_MOUSE_RIGHT) {
-            // Right-click on a note: select it and offer Open / Rename / Delete.
+            // Right-click on a note: Open / Copy / Rename / Delete. On the empty
+            // part of the list: New note / Refresh. Paste shows when a note or
+            // some text has been copied.
             if (!confirming_delete) {
                 const int cx = input::last_click_x();
                 const int cy = input::last_click_y();
+                int hit = -1;
                 for (std::size_t row = 0; row < visible; ++row) {
-                    if (!in_rect(cx, cy, frame.x + 40, frame.y + 158 + row * 32 - 4,
-                                 list_row_width(frame, list.count), 26)) continue;
-                    selected = first_visible + row;
-                    static const char* const items[] = {"OPEN", "RENAME", "DELETE"};
-                    const int choice = context_menu(cx, cy, items, 3);
-                    if (choice == 0) character = '\n';
-                    else if (choice == 1) character = 'r';
-                    else if (choice == 2) character = 'd';
-                    break;
+                    if (in_rect(cx, cy, frame.x + 40, frame.y + 158 + row * 32 - 4,
+                                list_row_width(frame, list.count), 26)) { hit = static_cast<int>(row); break; }
+                }
+                const bool in_panel = in_rect(cx, cy, frame.x + 28, frame.y + 112,
+                                              frame.width - 56, frame.height - 156);
+                if (hit >= 0 || in_panel) {
+                    enum { M_OPEN, M_COPY, M_RENAME, M_DELETE, M_NEW, M_REFRESH, M_PASTE };
+                    const char* labels[6];
+                    int actions[6];
+                    std::size_t n = 0;
+                    if (hit >= 0) {
+                        selected = first_visible + static_cast<std::size_t>(hit);
+                        labels[n] = "OPEN";   actions[n++] = M_OPEN;
+                        labels[n] = "COPY";   actions[n++] = M_COPY;
+                        labels[n] = "RENAME"; actions[n++] = M_RENAME;
+                        labels[n] = "DELETE"; actions[n++] = M_DELETE;
+                    } else {
+                        labels[n] = "NEW NOTE"; actions[n++] = M_NEW;
+                        labels[n] = "REFRESH";  actions[n++] = M_REFRESH;
+                    }
+                    if (notes_can_paste()) { labels[n] = "PASTE"; actions[n++] = M_PASTE; }
+                    const int choice = context_menu(cx, cy, labels, n);
+                    if (choice >= 0) {
+                        switch (actions[choice]) {
+                        case M_OPEN: character = '\n'; break;
+                        case M_RENAME: character = 'r'; break;
+                        case M_DELETE: character = 'd'; break;
+                        case M_NEW: character = 'n'; break;
+                        case M_REFRESH: status = "REFRESHED"; break;
+                        case M_COPY: {
+                            char path[48];
+                            notes_path(path, sizeof(path), list.names[selected]);
+                            status = clipboard::set_entry(path, false)
+                                ? "COPIED - RIGHT-CLICK AND CHOOSE PASTE" : "!COULD NOT COPY THAT";
+                            break;
+                        }
+                        default:
+                            if (list.count >= NOTES_MAX) status = "!TOO MANY NOTES (32 AT MOST)";
+                            else status = paste_into(NOTES_DIR);
+                            break;
+                        }
+                    }
                 }
             }
         } else if (code == input::SC_WHEEL_UP || code == input::SC_WHEEL_DOWN) {
