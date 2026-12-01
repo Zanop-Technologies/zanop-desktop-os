@@ -1293,6 +1293,67 @@ bool files_prompt_name(const char* title, const char* suffix, char* name,
     }
 }
 
+enum FileAction { FA_OPEN, FA_COPY, FA_RENAME, FA_DELETE, FA_PASTE,
+                  FA_NEW_FILE, FA_NEW_FOLDER, FA_NEW_DOCUMENT, FA_REFRESH };
+
+// Deletes a file or an empty folder; returns the status message.
+const char* delete_entry(const FS::DirectoryEntry& entry, const char* entry_path) {
+    const bool removed = entry.is_directory ? FS::remove_directory(entry_path)
+                                            : FS::remove_file(entry_path);
+    if (removed) return "ENTRY DELETED";
+    return is_system_path(entry_path) ? "SYSTEM FOLDER PROTECTED" : "FOLDER MUST BE EMPTY";
+}
+
+// Runs a context-menu action on the folder `dir` (and on `entry`, the item that
+// was right-clicked, if any). Shared by Files and the desktop. Returns the status
+// message; a leading '!' marks an error. FA_OPEN does nothing here.
+const char* run_file_action(FileAction action, const char* dir,
+                            const FS::DirectoryEntry* entry, const char* entry_path) {
+    if (action == FA_OPEN) return nullptr;
+    if (action == FA_REFRESH) return "REFRESHED";
+    if (action == FA_PASTE) return paste_into(dir);
+    if (action == FA_COPY) {
+        return entry && clipboard::set_entry(entry_path, entry->is_directory)
+            ? "COPIED - RIGHT-CLICK AND CHOOSE PASTE" : "!COULD NOT COPY THAT";
+    }
+    if (action == FA_DELETE) return entry ? delete_entry(*entry, entry_path) : "!NOTHING SELECTED";
+    if (is_system_path(dir) || (action == FA_RENAME && entry && is_system_path(entry_path)))
+        return "!SYSTEM FOLDER PROTECTED";
+    if (action == FA_RENAME) {
+        if (!entry) return "!NOTHING SELECTED";
+        char name[48] = {};
+        for (std::size_t i = 0; entry->name[i] != '\0' && i < 24; ++i) name[i] = entry->name[i];
+        if (!files_prompt_name("RENAME", "", name, sizeof(name), dir, entry->name)) return nullptr;
+        char new_path[48];
+        if (!append_path(new_path, sizeof(new_path), dir, name)) return "!PATH TOO LONG";
+        if (text_length(new_path) == text_length(entry_path) && clipboard::is_inside(new_path, entry_path))
+            return "NAME NOT CHANGED";
+        if (!copy_tree(entry_path, new_path, 0)) {
+            remove_tree(new_path, 0);
+            return "!COULD NOT RENAME (TOO BIG OR NO SPACE)";
+        }
+        return remove_tree(entry_path, 0) ? "RENAMED" : "!RENAMED, BUT THE OLD ONE COULD NOT BE REMOVED";
+    }
+    // New file / folder / document.
+    char name[48] = {};
+    const char* suffix = action == FA_NEW_DOCUMENT ? ".TXT" : "";
+    const char* title = action == FA_NEW_FILE ? "NEW FILE"
+                      : action == FA_NEW_FOLDER ? "NEW FOLDER" : "NEW DOCUMENT";
+    if (!files_prompt_name(title, suffix, name, sizeof(name), dir, nullptr)) return nullptr;
+    char full[48];
+    std::size_t n = 0;
+    for (; name[n] != '\0'; ++n) full[n] = name[n];
+    for (std::size_t i = 0; i <= text_length(suffix); ++i) full[n + i] = suffix[i];
+    char new_path[48];
+    const bool ok = append_path(new_path, sizeof(new_path), dir, full) &&
+        (action == FA_NEW_FOLDER ? FS::create_directory(new_path) : FS::create_file(new_path, ""));
+    if (!ok) return "!COULD NOT CREATE IT";
+    return action == FA_NEW_FOLDER ? "FOLDER CREATED"
+         : action == FA_NEW_DOCUMENT ? "DOCUMENT CREATED" : "FILE CREATED";
+}
+
+char g_files_start[48] = "/";   // folder Files opens in (the desktop sets it)
+
 void draw_file_manager() {
     std::size_t selected = 0;
     std::size_t first_visible = 0;
@@ -1300,6 +1361,8 @@ void draw_file_manager() {
     bool preview_readable = false;
     const char* status_message = nullptr;
     char current_directory[48] = "/";
+    for (std::size_t i = 0; i < sizeof(current_directory); ++i) current_directory[i] = g_files_start[i];
+    for (std::size_t i = 0; i < sizeof(g_files_start); ++i) g_files_start[i] = i == 0 ? '/' : '\0';
     char preview_name[48];
     char preview_path[48];
     char preview_content[256];
@@ -1426,9 +1489,8 @@ void draw_file_manager() {
         if (scancode == input::SC_MOUSE_RIGHT && !previewing) {
             const int cx = input::last_click_x();
             const int cy = input::last_click_y();
-            enum Action { OPEN, COPY, RENAME, DELETE, PASTE, NEW_FILE, NEW_FOLDER, NEW_DOCUMENT, REFRESH };
             const char* labels[7];
-            Action actions[7];
+            FileAction actions[7];
             std::size_t menu_count = 0;
             const std::size_t shown = count - first_visible < 8 ? count - first_visible : 8;
             bool on_row = false;
@@ -1439,84 +1501,36 @@ void draw_file_manager() {
                 on_row = true;
                 break;
             }
-            auto add_item = [&](const char* label, Action action) {
+            auto add_item = [&](const char* label, FileAction action) {
                 labels[menu_count] = label;
                 actions[menu_count++] = action;
             };
             if (on_row) {
-                add_item("OPEN", OPEN);
-                add_item("COPY", COPY);
-                add_item("RENAME", RENAME);
-                add_item("DELETE", DELETE);
-                if (clipboard::has_contents()) add_item("PASTE", PASTE);
+                add_item("OPEN", FA_OPEN);
+                add_item("COPY", FA_COPY);
+                add_item("RENAME", FA_RENAME);
+                add_item("DELETE", FA_DELETE);
+                if (clipboard::has_contents()) add_item("PASTE", FA_PASTE);
             } else if (in_rect(cx, cy, frame.x + 28, frame.y + 112, frame.width - 56, frame.height - 164)) {
-                add_item("NEW FILE", NEW_FILE);
-                add_item("NEW FOLDER", NEW_FOLDER);
-                add_item("NEW DOCUMENT", NEW_DOCUMENT);
-                add_item("REFRESH", REFRESH);
-                if (clipboard::has_contents()) add_item("PASTE", PASTE);
+                add_item("NEW FILE", FA_NEW_FILE);
+                add_item("NEW FOLDER", FA_NEW_FOLDER);
+                add_item("NEW DOCUMENT", FA_NEW_DOCUMENT);
+                add_item("REFRESH", FA_REFRESH);
+                if (clipboard::has_contents()) add_item("PASTE", FA_PASTE);
             }
             if (menu_count == 0) continue;
             const int choice = context_menu(cx, cy, labels, menu_count);
             if (choice < 0) continue;
-            const Action action = actions[choice];
+            const FileAction action = actions[choice];
             FS::DirectoryEntry entry{};
             char entry_path[48] = {};
             const bool have_entry = on_row && count > 0 &&
                 FS::directory_entry(current_directory, selected, entry) &&
                 append_path(entry_path, sizeof(entry_path), current_directory, entry.name);
-            const bool protected_dir = is_system_path(current_directory);
-            if (action == OPEN) {
-                character = '\n';
-            } else if (action == DELETE) {
-                character = 'd';
-            } else if (action == COPY) {
-                status_message = have_entry && clipboard::set_entry(entry_path, entry.is_directory)
-                    ? "COPIED - RIGHT-CLICK AND CHOOSE PASTE" : "!COULD NOT COPY THAT";
-            } else if (action == REFRESH) {
-                status_message = "REFRESHED";
-            } else if (action == PASTE) {
-                status_message = paste_into(current_directory);
-            } else if (protected_dir || (action == RENAME && have_entry && is_system_path(entry_path))) {
-                status_message = "!SYSTEM FOLDER PROTECTED";
-            } else if (action == RENAME && have_entry) {
-                char name[48] = {};
-                for (std::size_t i = 0; entry.name[i] != '\0' && i < 24; ++i) name[i] = entry.name[i];
-                if (files_prompt_name("RENAME", "", name, sizeof(name), current_directory, entry.name)) {
-                    char new_path[48];
-                    if (!append_path(new_path, sizeof(new_path), current_directory, name)) {
-                        status_message = "!PATH TOO LONG";
-                    } else if (text_length(name) == text_length(entry.name) &&
-                               clipboard::is_inside(new_path, entry_path) &&
-                               text_length(new_path) == text_length(entry_path)) {
-                        status_message = "NAME NOT CHANGED";
-                    } else if (!copy_tree(entry_path, new_path, 0)) {
-                        remove_tree(new_path, 0);
-                        status_message = "!COULD NOT RENAME (TOO BIG OR NO SPACE)";
-                    } else if (!remove_tree(entry_path, 0)) {
-                        status_message = "!RENAMED, BUT THE OLD ONE COULD NOT BE REMOVED";
-                    } else {
-                        status_message = "RENAMED";
-                    }
-                }
-            } else if (action == NEW_FILE || action == NEW_FOLDER || action == NEW_DOCUMENT) {
-                char name[48] = {};
-                const char* suffix = action == NEW_DOCUMENT ? ".TXT" : "";
-                const char* title = action == NEW_FILE ? "NEW FILE"
-                                  : action == NEW_FOLDER ? "NEW FOLDER" : "NEW DOCUMENT";
-                if (files_prompt_name(title, suffix, name, sizeof(name), current_directory, nullptr)) {
-                    char full[48];
-                    std::size_t n = 0;
-                    for (; name[n] != '\0'; ++n) full[n] = name[n];
-                    for (std::size_t i = 0; i <= text_length(suffix); ++i) full[n + i] = suffix[i];
-                    char new_path[48];
-                    const bool ok = append_path(new_path, sizeof(new_path), current_directory, full) &&
-                        (action == NEW_FOLDER ? FS::create_directory(new_path) : FS::create_file(new_path, ""));
-                    status_message = !ok ? "!COULD NOT CREATE IT"
-                                   : action == NEW_FOLDER ? "FOLDER CREATED"
-                                   : action == NEW_DOCUMENT ? "DOCUMENT CREATED" : "FILE CREATED";
-                }
-            }
+            if (action == FA_OPEN) character = '\n';
+            else if (action == FA_DELETE) character = 'd';
+            else status_message = run_file_action(action, current_directory,
+                                                  have_entry ? &entry : nullptr, entry_path);
             if (!character) continue;
         } else if (scancode == input::SC_MOUSE_RIGHT) {
             continue;
@@ -2271,6 +2285,148 @@ void run_graphical_app(const char* name) {
     else if (name[0] == 's' && name[1] == 'e') draw_settings();
     else if (name[0] == 's') draw_snake();
     else if (name[0] == 't') draw_terminal();
+}
+
+} // namespace desktop_shell
+
+namespace desktop_shell {
+namespace {
+
+// Things the user creates on the desktop live in this folder.
+constexpr const char* DESKTOP_DIR = "/Desktop";
+constexpr std::size_t DESKTOP_COLUMNS = 3;
+constexpr std::size_t DESKTOP_ROWS = 4;
+constexpr std::size_t DESKTOP_MAX = DESKTOP_COLUMNS * DESKTOP_ROWS;
+constexpr int DESKTOP_X = 232, DESKTOP_Y = 100, DESKTOP_DX = 100, DESKTOP_DY = 92;
+const char* g_desktop_notice = nullptr;
+int g_pending = -1;        // desktop menu choice waiting to run
+int g_pending_hit = -1;    // desktop item it applies to
+
+std::size_t desktop_count() {
+    if (!FS::is_directory(DESKTOP_DIR)) return 0;
+    const std::size_t n = FS::directory_entry_count(DESKTOP_DIR);
+    return n < DESKTOP_MAX ? n : DESKTOP_MAX;
+}
+
+void desktop_slot(std::size_t index, int& x, int& y) {
+    x = DESKTOP_X + static_cast<int>(index / DESKTOP_ROWS) * DESKTOP_DX;
+    y = DESKTOP_Y + static_cast<int>(index % DESKTOP_ROWS) * DESKTOP_DY;
+}
+
+int desktop_item_at(int px, int py) {
+    const std::size_t count = desktop_count();
+    for (std::size_t i = 0; i < count; ++i) {
+        int x, y;
+        desktop_slot(i, x, y);
+        if (px >= x - 8 && px < x + 76 && py >= y - 4 && py < y + 68) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+} // namespace
+
+// Paints the folders and files that live on the desktop.
+void draw_desktop_items() {
+    if (!surface::graphics_available()) return;
+    const std::size_t count = desktop_count();
+    for (std::size_t i = 0; i < count; ++i) {
+        FS::DirectoryEntry entry{};
+        if (!FS::directory_entry(DESKTOP_DIR, i, entry)) continue;
+        int x, y;
+        desktop_slot(i, x, y);
+        fx::add(x - 8, y - 4, 84, 72);
+        const std::size_t ux = static_cast<std::size_t>(x), uy = static_cast<std::size_t>(y);
+        if (entry.is_directory) {
+            surface::fill_pixel_rect(ux, uy + 4, 22, 8, {226, 176, 76});
+            surface::fill_pixel_rect(ux, uy + 10, 56, 38, {240, 196, 92});
+        } else {
+            surface::fill_pixel_rect(ux + 8, uy, 40, 48, {250, 249, 239});
+            surface::fill_pixel_rect(ux + 14, uy + 12, 28, 3, {150, 170, 175});
+            surface::fill_pixel_rect(ux + 14, uy + 22, 28, 3, {150, 170, 175});
+            surface::fill_pixel_rect(ux + 14, uy + 32, 20, 3, {150, 170, 175});
+        }
+        char label[16];
+        std::size_t n = 0;
+        for (; entry.name[n] != '\0' && n < 14; ++n) label[n] = entry.name[n];
+        label[n] = '\0';
+        surface::draw_text(ux, uy + 56, label, {255, 255, 255}, 1);
+    }
+}
+
+// Left click on a desktop item: true when it was one (Files opens on the desktop folder).
+bool desktop_open_at(int px, int py) {
+    if (desktop_item_at(px, py) < 0) return false;
+    for (std::size_t i = 0; DESKTOP_DIR[i] != '\0' || i == 0; ++i) {
+        g_files_start[i] = DESKTOP_DIR[i];
+        if (DESKTOP_DIR[i] == '\0') break;
+    }
+    return true;
+}
+
+// Right click on the desktop: shows the menu and remembers the choice.
+// Returns true when Files should open on the desktop folder. Otherwise the
+// caller repaints the desktop and then calls desktop_run_pending().
+bool desktop_right_click(int px, int py) {
+    g_pending = -1;
+    if (!FS::is_directory(DESKTOP_DIR)) FS::create_directory(DESKTOP_DIR);
+    const int hit = desktop_item_at(px, py);
+    FS::DirectoryEntry entry{};
+    char entry_path[48] = {};
+    const char* labels[7];
+    FileAction actions[7];
+    std::size_t n = 0;
+    if (hit >= 0 && FS::directory_entry(DESKTOP_DIR, static_cast<std::size_t>(hit), entry) &&
+        append_path(entry_path, sizeof(entry_path), DESKTOP_DIR, entry.name)) {
+        labels[n] = "OPEN";   actions[n++] = FA_OPEN;
+        labels[n] = "COPY";   actions[n++] = FA_COPY;
+        labels[n] = "RENAME"; actions[n++] = FA_RENAME;
+        labels[n] = "DELETE"; actions[n++] = FA_DELETE;
+    } else {
+        labels[n] = "NEW FILE";     actions[n++] = FA_NEW_FILE;
+        labels[n] = "NEW FOLDER";   actions[n++] = FA_NEW_FOLDER;
+        labels[n] = "NEW DOCUMENT"; actions[n++] = FA_NEW_DOCUMENT;
+        labels[n] = "REFRESH";      actions[n++] = FA_REFRESH;
+    }
+    if (clipboard::has_contents()) { labels[n] = "PASTE"; actions[n++] = FA_PASTE; }
+    const int choice = context_menu(px, py, labels, n);
+    if (choice < 0) return false;
+    if (actions[choice] == FA_OPEN) return desktop_open_at(px, py);
+    g_pending = static_cast<int>(actions[choice]);
+    g_pending_hit = hit;
+    return false;
+}
+
+// Runs the action chosen in the desktop menu (after the desktop was repainted).
+void desktop_run_pending() {
+    if (g_pending < 0) return;
+    const FileAction action = static_cast<FileAction>(g_pending);
+    g_pending = -1;
+    if (desktop_count() >= DESKTOP_MAX &&
+        (action == FA_NEW_FILE || action == FA_NEW_FOLDER ||
+         action == FA_NEW_DOCUMENT || action == FA_PASTE)) {
+        g_desktop_notice = "!DESKTOP IS FULL (12 ITEMS)";
+        return;
+    }
+    FS::DirectoryEntry entry{};
+    char entry_path[48] = {};
+    const bool have_entry = g_pending_hit >= 0 &&
+        FS::directory_entry(DESKTOP_DIR, static_cast<std::size_t>(g_pending_hit), entry) &&
+        append_path(entry_path, sizeof(entry_path), DESKTOP_DIR, entry.name);
+    g_desktop_notice = run_file_action(action, DESKTOP_DIR, have_entry ? &entry : nullptr, entry_path);
+}
+
+// Shows the result of the last desktop action for a moment.
+void desktop_show_notice() {
+    const char* message = g_desktop_notice;
+    g_desktop_notice = nullptr;
+    if (!message || !surface::graphics_available()) return;
+    const bool error = message[0] == '!';
+    if (error) ++message;
+    const std::size_t width = text_length(message) * 6 + 24;
+    surface::fill_pixel_rect(232, 56, width, 26, error ? Color{250, 226, 220} : Color{222, 240, 230});
+    surface::draw_text(244, 65, message, error ? CORAL : TEAL, 1);
+    surface::present();
+    fx::delay_ms(1300);
 }
 
 } // namespace desktop_shell

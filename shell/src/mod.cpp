@@ -113,6 +113,7 @@ void paint_desktop(bool menu_open, compositor::Window* menu) {
     VGA::writer.clear_screen();
     fx::clear();                       // clickable areas are re-registered as things draw
     draw_background();
+    draw_desktop_items();
     draw_top_bar();
     draw_bottom_bar();
     if (menu_open && menu) {
@@ -238,6 +239,28 @@ void run() {
                     }
                 } else if (const char* app = app_at(click_x, click_y)) {
                     launch_app(app, menu_open, menu);
+                } else if (desktop_open_at(click_x, click_y)) {
+                    launch_app("files", menu_open, menu);
+                }
+                continue;
+            }
+            if (sc == input::SC_MOUSE_RIGHT) {
+                const int rx = input::last_click_x();
+                const int ry = input::last_click_y();
+                const std::size_t sh = surface::pixel_height();
+                const bool on_bars = ry < static_cast<int>(menubar::BAR_HEIGHT) ||
+                                     ry >= static_cast<int>(sh > 56 ? sh - 56 : 0);
+                if (surface::graphics_available() && !on_bars && !menu_open &&
+                    g_dropdown == menubar::NONE && !app_at(rx, ry)) {
+                    const bool open_files = desktop_right_click(rx, ry);
+                    if (open_files) launch_app("files", menu_open, menu);
+                    else {
+                        redraw(menu_open, &menu);        // clears the menu first
+                        desktop_run_pending();
+                        redraw(menu_open, &menu);        // shows the change
+                        desktop_show_notice();
+                        redraw(menu_open, &menu);        // then removes the notice
+                    }
                 }
                 continue;
             }
