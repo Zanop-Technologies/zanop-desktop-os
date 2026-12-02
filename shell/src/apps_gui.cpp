@@ -1,4 +1,5 @@
 #include "apps_gui.hpp"
+#include "clock_offset.hpp"
 #include "desktop.hpp"
 #include "taskbar.hpp"
 #include "legacy_shell.hpp"
@@ -261,8 +262,45 @@ bool close_clicked(const AppFrame& frame, const UiEvent& e) {
 }
 
 int clock_offset_minutes = 0;
+constexpr char CLOCK_PATH[] = "/system/CLOCK.CFG";
+bool clock_config_loaded = false;
+std::size_t clock_config_device = 0;
+const char* clock_config_status = "SESSION ONLY";
+
+void load_clock_offset() {
+    if (!FS::is_mounted()) {
+        clock_config_loaded = false;
+        clock_config_status = "SESSION ONLY (NO DISK)";
+        return;
+    }
+    const auto device = FS::mounted_device();
+    if (clock_config_loaded && clock_config_device == device) return;
+    clock_config_loaded = true;
+    clock_config_device = device;
+    clock_offset_minutes = 0;
+    clock_config_status = "NO SAVED OFFSET";
+    std::uint8_t data[clock_offset::SIZE]{};
+    std::size_t size = 0;
+    if (FS::read_file(CLOCK_PATH, data, sizeof(data), size) &&
+        size == sizeof(data) && clock_offset::decode(data, clock_offset_minutes)) {
+        clock_config_status = "OFFSET SAVED";
+    }
+}
+
+void save_clock_offset() {
+    if (!FS::is_mounted()) {
+        clock_config_loaded = false;
+        clock_config_status = "SESSION ONLY (NO DISK)";
+        return;
+    }
+    std::uint8_t data[clock_offset::SIZE]{};
+    const bool saved = clock_offset::encode(clock_offset_minutes, data) &&
+                       FS::write_file(CLOCK_PATH, data, sizeof(data));
+    clock_config_status = saved ? "OFFSET SAVED" : "SESSION ONLY (SAVE FAILED)";
+}
 
 void draw_clock() {
+    load_clock_offset();
     constexpr Color ORANGE{246, 166, 105};
     // Chrome is static, so paint it once. The poll loop below runs hundreds of
     // times a second; rebuilding the whole window every one of those is what
@@ -299,6 +337,8 @@ void draw_clock() {
             offset[8] = '0' + magnitude % 60 % 10;
             surface::fill_pixel_rect(frame.x + 32, frame.y + 280, frame.width - 64, 24, PANEL);
             surface::draw_text(frame.x + 32, frame.y + 280, offset, INK, 1);
+            surface::fill_pixel_rect(frame.x + 32, frame.y + 310, frame.width - 64, 18, PANEL);
+            surface::draw_text(frame.x + 32, frame.y + 310, clock_config_status, MUTED, 1);
             previous_second = second;
             surface::present();
         }
@@ -307,11 +347,13 @@ void draw_clock() {
         if (code && (*code == 0x01 || is_close_click(frame, *code))) return;
         if (code) {
             auto key = input::scancode_to_ascii(*code);
-            if (key && (*key == '+' || *key == '=') && clock_offset_minutes < 840) {
-                clock_offset_minutes += 15;
+            if (key && (*key == '+' || *key == '=') && clock_offset_minutes < clock_offset::MAX) {
+                clock_offset_minutes += clock_offset::STEP;
+                save_clock_offset();
                 previous_second = 0xFF;
-            } else if (key && *key == '-' && clock_offset_minutes > -720) {
-                clock_offset_minutes -= 15;
+            } else if (key && *key == '-' && clock_offset_minutes > clock_offset::MIN) {
+                clock_offset_minutes -= clock_offset::STEP;
+                save_clock_offset();
                 previous_second = 0xFF;
             }
         }
@@ -873,6 +915,7 @@ const char* notes_edit(const char* file_name, bool is_new) {
     bool dragging = false;                  // the left button is held after pressing in the text
     unsigned drag_tick = 0;                 // paces scrolling while dragging above or below the text
     while (true) {
+      desktop-mouse-ui
         // How many rows the note takes (newlines and wrapping).
         std::size_t total_rows = 1;
         {
@@ -894,8 +937,10 @@ const char* notes_edit(const char* file_name, bool is_new) {
         }
         follow_cursor = false;
         if (view_first > last_first) view_first = last_first;
-
-        AppFrame frame = draw_frame("NOTES", subtitle);
+      
+        AppFrame frame = draw_frame("NOTES", "TYPE A NOTE - SAVE OR ESC WRITES NOTE.TXT");
+        if (!saved && frame.width > 56 && frame.height > 164)
+            fx::add_text(frame.x + 28, frame.y + 112, frame.width - 56, frame.height - 164);
         surface::fill_pixel_rect(frame.x + 28, frame.y + 112, frame.width - 56,
                                  frame.height - 164, {250, 249, 239});
 
@@ -2949,6 +2994,7 @@ void term_draw(const AppFrame& frame, const char* input_text,
             y += 16;
         }
     }
+    desktop-mouse-ui
     if (max_skip > 0) {
         // Scrollbar on the right edge, only while there is history to scroll.
         const std::size_t track_h = term_rows_shown * 16;
@@ -2959,6 +3005,11 @@ void term_draw(const AppFrame& frame, const char* input_text,
             TERM_BAR_W - 4, scrollbar::thumb_height(track_h, total, term_rows_shown),
             term_back ? green : Color{110, 110, 110});
     }
+
+    // The prompt moves as output grows; replace its old hit region.
+    fx::clear();
+    if (frame.width >= 46) fx::add(frame.x + frame.width - 46, frame.y + 8, 40, 40);
+    main
     const auto prompt_len = text_length(prompt);
     const auto input_len = text_length(input_text);
     if (prompt_len < columns) {
@@ -2966,6 +3017,7 @@ void term_draw(const AppFrame& frame, const char* input_text,
         const auto room = columns - prompt_len;
         const auto offset = input_len >= room ? input_len - room + 1 : 0;
         const auto x = frame.x + 24 + prompt_len * surface::text_advance(1);
+        fx::add_text(x, y, room * surface::text_advance(1), 16);
         surface::draw_text(x, y, input_text + offset, foreground, 1, font);
         surface::draw_text(x + (input_len - offset) * surface::text_advance(1),
                            y, "_", foreground, 1, font);
