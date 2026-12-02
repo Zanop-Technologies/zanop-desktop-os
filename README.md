@@ -106,7 +106,7 @@ Use a disposable virtual disk for testing.
 ├── external
 └── home/
   ├── Desktop
-  ├── Documents
+  ├── DOCS
   ├── Videos
   └── Music
 ```
