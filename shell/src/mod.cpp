@@ -239,8 +239,15 @@ void run() {
                     }
                 } else if (const char* app = app_at(click_x, click_y)) {
                     launch_app(app, menu_open, menu);
-                } else if (desktop_open_at(click_x, click_y)) {
-                    launch_app("files", menu_open, menu);
+                } else if (!bar_row && surface::graphics_available() &&
+                           click_y >= static_cast<int>(menubar::BAR_HEIGHT)) {
+                    // Desktop items: click opens, drag selects, Ctrl+click adds.
+                    struct Repaint { bool menu_open; compositor::Window* menu; } repaint{menu_open, &menu};
+                    const bool open_files = desktop_press(click_x, click_y, [](void* context) {
+                        auto* r = static_cast<Repaint*>(context);
+                        redraw(r->menu_open, r->menu);
+                    }, &repaint);
+                    if (open_files) launch_app("files", menu_open, menu);
                 }
                 continue;
             }
@@ -278,6 +285,18 @@ void run() {
             }
             // Ctrl+V pastes what was copied onto the desktop.
             const auto ascii = input::scancode_to_ascii(sc);
+            if (ascii && *ascii == input::KEY_COPY && !menu_open && g_dropdown == menubar::NONE) {
+                desktop_copy_selected();
+                redraw(menu_open, &menu);
+                desktop_show_notice();
+                redraw(menu_open, &menu);
+                continue;
+            }
+            if (ascii && *ascii == input::KEY_SELECT_ALL && !menu_open && g_dropdown == menubar::NONE) {
+                desktop_select_all();
+                redraw(menu_open, &menu);
+                continue;
+            }
             if (ascii && *ascii == input::KEY_PASTE && !menu_open && g_dropdown == menubar::NONE) {
                 desktop_paste();
                 redraw(menu_open, &menu);

@@ -2912,6 +2912,9 @@ constexpr std::size_t DESKTOP_ROWS = 4;
 constexpr std::size_t DESKTOP_MAX = DESKTOP_COLUMNS * DESKTOP_ROWS;
 constexpr int DESKTOP_X = 232, DESKTOP_Y = 100, DESKTOP_DX = 100, DESKTOP_DY = 92;
 const char* g_desktop_notice = nullptr;
+selection::Marks g_desktop_marks;     // desktop items that are selected
+bool g_band_active = false;           // a selection rectangle is being dragged
+int g_band_x0 = 0, g_band_y0 = 0, g_band_x1 = 0, g_band_y1 = 0;
 int g_pending = -1;        // desktop menu choice waiting to run
 int g_pending_hit = -1;    // desktop item it applies to
 
@@ -2949,6 +2952,13 @@ void draw_desktop_items() {
         desktop_slot(i, x, y);
         fx::add(x - 8, y - 4, 84, 72);
         const std::size_t ux = static_cast<std::size_t>(x), uy = static_cast<std::size_t>(y);
+        if (g_desktop_marks.get(i)) {
+            surface::fill_pixel_rect(ux - 8, uy - 4, 84, 72, {36, 92, 112});
+            surface::fill_pixel_rect(ux - 8, uy - 4, 84, 2, TEAL);
+            surface::fill_pixel_rect(ux - 8, uy + 66, 84, 2, TEAL);
+            surface::fill_pixel_rect(ux - 8, uy - 4, 2, 72, TEAL);
+            surface::fill_pixel_rect(ux + 74, uy - 4, 2, 72, TEAL);
+        }
         if (entry.is_directory) {
             surface::fill_pixel_rect(ux, uy + 4, 22, 8, {226, 176, 76});
             surface::fill_pixel_rect(ux, uy + 10, 56, 38, {240, 196, 92});
@@ -2964,6 +2974,18 @@ void draw_desktop_items() {
         label[n] = '\0';
         surface::draw_text(ux, uy + 56, label, {255, 255, 255}, 1);
     }
+    if (g_band_active) {                       // the rectangle being dragged
+        const int lo_x = g_band_x0 < g_band_x1 ? g_band_x0 : g_band_x1;
+        const int hi_x = g_band_x0 < g_band_x1 ? g_band_x1 : g_band_x0;
+        const int lo_y = g_band_y0 < g_band_y1 ? g_band_y0 : g_band_y1;
+        const int hi_y = g_band_y0 < g_band_y1 ? g_band_y1 : g_band_y0;
+        const std::size_t bx = static_cast<std::size_t>(lo_x), by = static_cast<std::size_t>(lo_y);
+        const std::size_t bw = static_cast<std::size_t>(hi_x - lo_x) + 1, bh = static_cast<std::size_t>(hi_y - lo_y) + 1;
+        surface::fill_pixel_rect(bx, by, bw, 1, TEAL);
+        surface::fill_pixel_rect(bx, by + bh - 1, bw, 1, TEAL);
+        surface::fill_pixel_rect(bx, by, 1, bh, TEAL);
+        surface::fill_pixel_rect(bx + bw - 1, by, 1, bh, TEAL);
+    }
 }
 
 // Left click on a desktop item: true when it was one (Files opens on the desktop folder).
@@ -2976,6 +2998,68 @@ bool desktop_open_at(int px, int py) {
     return true;
 }
 
+// A left press on the desktop (not on a bar or an app icon). Ctrl+click toggles
+// an item; dragging draws a selection rectangle and selects the items it
+// touches; a plain click on an item opens it (Files on the desktop folder, as
+// before) and one on empty desktop clears the selection. `redraw(context)`
+// repaints the desktop. Returns true when Files should open.
+bool desktop_press(int px, int py, void (*redraw)(void*), void* context) {
+    const int hit = desktop_item_at(px, py);
+    if (input::ctrl_held() && hit >= 0) {
+        g_desktop_marks.toggle(static_cast<std::size_t>(hit));
+        redraw(context);
+        return false;
+    }
+    const selection::Marks before = g_desktop_marks;        // kept when Ctrl is held
+    const bool keep = input::ctrl_held();
+    bool moved = false;
+    int drawn_x = px, drawn_y = py;
+    while (pointer::left_down) {
+        (void)input::try_read_scancode();                  // keeps the pointer moving
+        const int dx = pointer::cursor_x - px, dy = pointer::cursor_y - py;
+        if (!moved && dx > -4 && dx < 4 && dy > -4 && dy < 4) continue;
+        moved = true;
+        const int mx = pointer::cursor_x - drawn_x, my = pointer::cursor_y - drawn_y;
+        if (g_band_active && mx > -3 && mx < 3 && my > -3 && my < 3) continue;
+        drawn_x = pointer::cursor_x;
+        drawn_y = pointer::cursor_y;
+        g_band_active = true;
+        g_band_x0 = px; g_band_y0 = py; g_band_x1 = drawn_x; g_band_y1 = drawn_y;
+        const int lo_x = px < drawn_x ? px : drawn_x, hi_x = px < drawn_x ? drawn_x : px;
+        const int lo_y = py < drawn_y ? py : drawn_y, hi_y = py < drawn_y ? drawn_y : py;
+        if (keep) g_desktop_marks = before; else g_desktop_marks.clear();
+        const std::size_t count = desktop_count();
+        for (std::size_t i = 0; i < count; ++i) {
+            int x, y;
+            desktop_slot(i, x, y);
+            if (x + 76 > lo_x && x - 8 < hi_x && y + 68 > lo_y && y - 4 < hi_y) g_desktop_marks.set(i, true);
+        }
+        redraw(context);
+    }
+    if (moved) {
+        g_band_active = false;
+        redraw(context);
+        return false;
+    }
+    if (hit >= 0) {
+        g_desktop_marks.set_range(static_cast<std::size_t>(hit), static_cast<std::size_t>(hit));
+        return desktop_open_at(px, py);
+    }
+    if (g_desktop_marks.total(desktop_count()) > 0) {
+        g_desktop_marks.clear();
+        redraw(context);
+    }
+    return false;
+}
+
+// Ctrl+C / Ctrl+A on the desktop.
+void desktop_copy_selected() {
+    g_menu_limited = false;
+    g_desktop_notice = g_desktop_marks.total(desktop_count()) > 0
+        ? copy_marked(DESKTOP_DIR, g_desktop_marks, desktop_count()) : "!SELECT SOMETHING ON THE DESKTOP FIRST";
+}
+void desktop_select_all() { g_desktop_marks.select_all(desktop_count()); }
+
 // Right click on the desktop: shows the menu and remembers the choice.
 // Returns true when Files should open on the desktop folder. Otherwise the
 // caller repaints the desktop and then calls desktop_run_pending().
@@ -2984,12 +3068,18 @@ bool desktop_right_click(int px, int py) {
     g_menu_limited = false;
     if (!FS::is_directory(DESKTOP_DIR)) FS::create_directory(DESKTOP_DIR);
     const int hit = desktop_item_at(px, py);
+    if (hit >= 0 && !g_desktop_marks.get(static_cast<std::size_t>(hit)))
+        g_desktop_marks.set_range(static_cast<std::size_t>(hit), static_cast<std::size_t>(hit));
+    else if (hit < 0) g_desktop_marks.clear();
     FS::DirectoryEntry entry{};
     char entry_path[48] = {};
     const char* labels[7];
     FileAction actions[7];
     std::size_t n = 0;
-    if (hit >= 0 && FS::directory_entry(DESKTOP_DIR, static_cast<std::size_t>(hit), entry) &&
+    if (hit >= 0 && g_desktop_marks.total(desktop_count()) > 1) {
+        labels[n] = "COPY";   actions[n++] = FA_COPY;
+        labels[n] = "DELETE"; actions[n++] = FA_DELETE;
+    } else if (hit >= 0 && FS::directory_entry(DESKTOP_DIR, static_cast<std::size_t>(hit), entry) &&
         append_path(entry_path, sizeof(entry_path), DESKTOP_DIR, entry.name)) {
         labels[n] = "OPEN";   actions[n++] = FA_OPEN;
         labels[n] = "COPY";   actions[n++] = FA_COPY;
@@ -3021,6 +3111,15 @@ void desktop_run_pending() {
         g_desktop_notice = "!DESKTOP IS FULL (12 ITEMS)";
         return;
     }
+    if (g_desktop_marks.total(desktop_count()) > 1 && (action == FA_COPY || action == FA_DELETE)) {
+        if (action == FA_COPY) g_desktop_notice = copy_marked(DESKTOP_DIR, g_desktop_marks, desktop_count());
+        else {
+            g_desktop_notice = delete_marked(DESKTOP_DIR, g_desktop_marks, desktop_count());
+            g_desktop_marks.clear();
+        }
+        return;
+    }
+    if (action != FA_COPY) g_desktop_marks.clear();      // the items change: forget the selection
     FS::DirectoryEntry entry{};
     char entry_path[48] = {};
     const bool have_entry = g_pending_hit >= 0 &&
@@ -3036,6 +3135,7 @@ void desktop_paste() {
     if (!clipboard::has_contents()) g_desktop_notice = "!NOTHING TO PASTE";
     else if (desktop_count() >= DESKTOP_MAX) g_desktop_notice = "!DESKTOP IS FULL (12 ITEMS)";
     else g_desktop_notice = paste_into(DESKTOP_DIR);
+    g_desktop_marks.clear();
 }
 
 // Shows the result of the last desktop action for a moment.
