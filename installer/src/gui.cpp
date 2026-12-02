@@ -562,7 +562,7 @@ void format_selected_target() {
     }
 
     if (boot_payload_data != nullptr && boot_payload_size != 0 &&
-        !FS::write_file("/system/engine/zanop-kernel.payload", boot_payload_data,
+        !FS::write_file("/system/engine/ZANOP.IMG", boot_payload_data,
                         boot_payload_size)) {
         blocked_reason = "KERNEL PAYLOAD WRITE FAILED";
         page = Page::Blocked;
