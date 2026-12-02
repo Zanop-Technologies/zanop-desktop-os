@@ -746,6 +746,44 @@ void list_wheel(std::uint8_t code, std::size_t total, std::size_t& first, std::s
 }
 
 // Edits one note. Returns the status text to show on the list ("" for none).
+constexpr std::size_t NOTE_EDIT_COLS = 63;   // characters per row in the note editor
+
+// The row and column where position `upto` (between characters) is drawn.
+void edit_position(const char* text, std::size_t length, std::size_t upto,
+                   std::size_t& row, std::size_t& col) {
+    row = 0;
+    col = 0;
+    for (std::size_t i = 0; i < upto && i < length; ++i) {
+        if (text[i] == '\n') { ++row; col = 0; continue; }
+        if (col == NOTE_EDIT_COLS) { ++row; col = 0; }
+        ++col;
+    }
+    if (upto < length && text[upto] != '\n' && col == NOTE_EDIT_COLS) { ++row; col = 0; }
+}
+
+// The position nearest to a row and column of the note editor.
+std::size_t edit_index_at(const char* text, std::size_t length, std::size_t target_row, std::size_t target_col) {
+    std::size_t r = 0, c = 0;
+    for (std::size_t i = 0; i <= length; ++i) {
+        if (r == target_row && c >= target_col) return i;
+        if (i == length) break;
+        if (text[i] == '\n') {
+            ++r;
+            c = 0;
+            if (r > target_row) return i;
+            continue;
+        }
+        if (c == NOTE_EDIT_COLS) {
+            ++r;
+            c = 0;
+            if (r > target_row) return i;
+            if (r == target_row && c >= target_col) return i;
+        }
+        ++c;
+    }
+    return length;
+}
+
 const char* notes_edit(const char* file_name, bool is_new) {
     char path[48];
     notes_path(path, sizeof(path), file_name);
@@ -769,23 +807,35 @@ const char* notes_edit(const char* file_name, bool is_new) {
     }
     bool saved = false;
     const char* result = "";
-    constexpr std::size_t EDIT_COLS = 63;   // characters per row
+    constexpr std::size_t EDIT_COLS = NOTE_EDIT_COLS;   // characters per row
     constexpr std::size_t EDIT_ROWS = 13;   // rows showing at once
     std::size_t view_first = 0;             // first row showing
-    bool to_bottom = true;                  // typing keeps the end of the note in view
+    std::size_t cursor = length;            // where typing goes (between characters)
+    selection::Range sel;                   // the selected text, if any
+    bool follow_cursor = true;              // scroll so the cursor is showing
+    bool dragging = false;                  // the left button is held after pressing in the text
+    unsigned drag_tick = 0;                 // paces scrolling while dragging above or below the text
     while (true) {
-        // How many rows the note takes (newlines and wrapping), and where the
-        // cursor is: the end of the text.
+        // How many rows the note takes (newlines and wrapping).
         std::size_t total_rows = 1;
-        std::size_t cursor_col = 0;
-        for (std::size_t index = 0; index < length; ++index) {
-            if (note[index] == '\n') { ++total_rows; cursor_col = 0; continue; }
-            if (cursor_col == EDIT_COLS) { ++total_rows; cursor_col = 0; }
-            ++cursor_col;
+        {
+            std::size_t col = 0;
+            for (std::size_t index = 0; index < length; ++index) {
+                if (note[index] == '\n') { ++total_rows; col = 0; continue; }
+                if (col == EDIT_COLS) { ++total_rows; col = 0; }
+                ++col;
+            }
         }
         const std::size_t last_first = scrollbar::max_first(total_rows, EDIT_ROWS);
-        if (to_bottom) view_first = last_first;
-        to_bottom = false;
+        if (cursor > length) cursor = length;
+        sel.clamp(length);
+        std::size_t caret_row = 0, caret_col = 0;
+        edit_position(note, length, cursor, caret_row, caret_col);
+        if (follow_cursor) {
+            if (caret_row < view_first) view_first = caret_row;
+            else if (caret_row >= view_first + EDIT_ROWS) view_first = caret_row + 1 - EDIT_ROWS;
+        }
+        follow_cursor = false;
         if (view_first > last_first) view_first = last_first;
 
         AppFrame frame = draw_frame("NOTES", subtitle);
@@ -794,33 +844,84 @@ const char* notes_edit(const char* file_name, bool is_new) {
 
         std::size_t row = 0;
         std::size_t column = 0;
+        std::size_t row_first = 0;              // index of the first character in this row
         char line[EDIT_COLS + 1];
-        auto flush_row = [&]() {
+        auto flush_row = [&](bool ends_with_newline) {
             if (row < view_first || row >= view_first + EDIT_ROWS) return;
             line[column] = '\0';
-            surface::draw_text(frame.x + 46, frame.y + 130 + (row - view_first) * 20, line, INK, 1);
+            const std::size_t row_y = frame.y + 130 + (row - view_first) * 20;
+            // Selected characters get a highlight behind them.
+            for (std::size_t k = 0; k <= column; ++k) {
+                const bool in_sel = k < column ? sel.contains(row_first + k)
+                                               : (ends_with_newline && sel.contains(row_first + k));
+                if (!in_sel) continue;
+                std::size_t end = k;
+                while (end + 1 <= column && (end + 1 < column ? sel.contains(row_first + end + 1)
+                                                              : (ends_with_newline && sel.contains(row_first + end + 1)))) ++end;
+                surface::fill_pixel_rect(frame.x + 46 + k * 6, row_y - 3, (end - k + 1) * 6, 17, {170, 214, 210});
+                k = end;
+            }
+            surface::draw_text(frame.x + 46, row_y, line, INK, 1);
         };
         for (std::size_t index = 0; index < length; ++index) {
-            if (note[index] == '\n') { flush_row(); ++row; column = 0; continue; }
-            if (column == EDIT_COLS) { flush_row(); ++row; column = 0; }
+            if (note[index] == '\n') { flush_row(true); ++row; column = 0; row_first = index + 1; continue; }
+            if (column == EDIT_COLS) { flush_row(false); ++row; column = 0; row_first = index; }
             line[column++] = note[index];
         }
-        flush_row();
-        if (!saved && row >= view_first && row < view_first + EDIT_ROWS) {
-            surface::fill_pixel_rect(frame.x + 46 + column * 6, frame.y + 130 + (row - view_first) * 20,
+        flush_row(false);
+        if (!saved && caret_row >= view_first && caret_row < view_first + EDIT_ROWS && sel.empty()) {
+            surface::fill_pixel_rect(frame.x + 46 + caret_col * 6, frame.y + 130 + (caret_row - view_first) * 20,
                                      2, 10, TEAL);
         }
         draw_scrollbar(frame.x + frame.width - 56, frame.y + 120, 260, total_rows, EDIT_ROWS, view_first);
         if (saved) surface::draw_text(frame.x + 46, frame.y + frame.height - 55,
                                      result[0] == 'S' ? "SAVED - PRESS A KEY" : result,
                                      result[0] == 'S' ? TEAL : CORAL, 1);
-        else draw_button(frame.x + frame.width - 110, frame.y + frame.height - 46, 80, "SAVE");
+        else {
+            draw_button(frame.x + frame.width - 110, frame.y + frame.height - 46, 80, "SAVE");
+            surface::draw_text(frame.x + 46, frame.y + frame.height - 40,
+                               sel.empty() ? "DRAG TO SELECT TEXT   CTRL+A ALL   CTRL+C COPY"
+                                           : "CTRL+C COPY   CTRL+X CUT   TYPE TO REPLACE", MUTED, 1);
+        }
         present_frame(frame);
 
-        std::uint8_t code = read_press();
+        // The text under a pointer position, as a character index.
+        auto index_at_pointer = [&]() -> std::size_t {
+            const int rel_y = pointer::cursor_y - static_cast<int>(frame.y + 130);
+            std::size_t target_row = view_first;
+            if (rel_y >= 0) target_row = view_first + static_cast<std::size_t>(rel_y) / 20;
+            if (target_row > view_first + EDIT_ROWS - 1) target_row = view_first + EDIT_ROWS - 1;
+            const int rel_x = pointer::cursor_x - static_cast<int>(frame.x + 46);
+            std::size_t target_col = rel_x <= 0 ? 0 : static_cast<std::size_t>(rel_x + 3) / 6;
+            if (target_col > EDIT_COLS) target_col = EDIT_COLS;
+            return edit_index_at(note, length, target_row, target_col);
+        };
+
+        std::uint8_t code = 0;
+        while (true) {
+            if (dragging && !saved) {
+                // The button is held after pressing in the text: dragging selects.
+                (void)input::try_read_scancode();
+                if (!pointer::left_down) {
+                    dragging = false;
+                    if (sel.empty()) sel.clear();
+                    break;
+                }
+                const int top = static_cast<int>(frame.y + 130);
+                const int bottom = top + static_cast<int>(EDIT_ROWS * 20);
+                if (pointer::cursor_y < top && view_first > 0 && ++drag_tick % 30000 == 0) { --view_first; break; }
+                if (pointer::cursor_y > bottom && view_first < last_first && ++drag_tick % 30000 == 0) { ++view_first; break; }
+                const std::size_t at = index_at_pointer();
+                if (at != sel.caret) { sel.extend(at); cursor = at; break; }
+                continue;
+            }
+            code = read_press();
+            break;
+        }
         if (saved) return result[0] == 'S' ? "NOTE SAVED" : result;
+        if (code == 0) continue;
         // Scrolling: mouse wheel, scrollbar clicks and Up/Down arrow keys move
-        // the view; typing brings the end of the note back into view.
+        // the view; typing brings the cursor back into view.
         if (code == input::SC_WHEEL_UP || code == input::SC_WHEEL_DOWN) {
             wheel_scroll(code, total_rows, EDIT_ROWS, view_first);
             continue;
@@ -829,46 +930,90 @@ const char* notes_edit(const char* file_name, bool is_new) {
             scrollbar_click(frame.x + frame.width - 56, frame.y + 120, 260,
                             input::last_click_x(), input::last_click_y(),
                             total_rows, EDIT_ROWS, view_first)) continue;
+        if (code == input::SC_MOUSE_CLICK &&
+            in_rect(input::last_click_x(), input::last_click_y(), frame.x + 40, frame.y + 120,
+                    frame.width - 100, EDIT_ROWS * 20 + 6)) {
+            // A press in the text puts the cursor there and starts a selection.
+            cursor = index_at_pointer();
+            sel.start(cursor);
+            dragging = true;
+            drag_tick = 0;
+            continue;
+        }
         if (auto arrow = input::decode_arrow_key(code)) {
             if (*arrow == input::ArrowKey::Up && view_first > 0) --view_first;
             else if (*arrow == input::ArrowKey::Down && view_first < last_first) ++view_first;
+            else if (*arrow == input::ArrowKey::Left) {
+                cursor = !sel.empty() ? sel.lo() : (cursor > 0 ? cursor - 1 : 0);
+                sel.clear();
+                follow_cursor = true;
+            } else if (*arrow == input::ArrowKey::Right) {
+                cursor = !sel.empty() ? sel.hi() : (cursor < length ? cursor + 1 : length);
+                sel.clear();
+                follow_cursor = true;
+            }
             continue;
         }
+        auto delete_selection = [&]() {
+            if (sel.empty()) return;
+            length = selection::erase(note, length, sel);
+            cursor = sel.caret;
+            sel.clear();
+        };
+        auto insert_char = [&](char c) {
+            if (length + 1 >= sizeof(note)) return;
+            for (std::size_t i = length; i > cursor; --i) note[i] = note[i - 1];
+            note[cursor++] = c;
+            note[++length] = '\0';
+        };
+        auto copy_text = [&]() {
+            note[length] = '\0';
+            if (!sel.empty()) clipboard::set_text(note + sel.lo(), sel.length());
+            else clipboard::set_text(note, length);
+        };
+        auto paste_text = [&]() {
+            delete_selection();
+            const char* source = clipboard_as_text(true);
+            for (std::size_t i = 0; source[i] != '\0'; ++i)
+                if (source[i] == '\n' || source[i] >= 32) insert_char(source[i]);
+            follow_cursor = true;
+        };
+        auto cut_text = [&]() {
+            copy_text();
+            if (sel.empty()) { length = 0; note[0] = '\0'; cursor = 0; }   // nothing selected: cut everything
+            else delete_selection();
+            follow_cursor = true;
+        };
         bool menu_save = false;
         if (code == input::SC_MOUSE_RIGHT) {
-            // Right-click in the editor: copy the whole note, paste, clear or save.
-            enum { E_COPY, E_PASTE, E_CLEAR, E_SAVE };
-            const char* labels[4];
-            int actions[4];
+            // Right-click in the editor: copy, cut, paste, select all, clear or save.
+            enum { E_COPY, E_CUT, E_PASTE, E_ALL, E_CLEAR, E_SAVE };
+            const char* labels[7];
+            int actions[7];
             std::size_t n = 0;
-            if (length > 0) { labels[n] = "COPY ALL"; actions[n++] = E_COPY; }
+            if (!sel.empty()) {
+                labels[n] = "COPY"; actions[n++] = E_COPY;
+                labels[n] = "CUT"; actions[n++] = E_CUT;
+            } else if (length > 0) {
+                labels[n] = "COPY ALL"; actions[n++] = E_COPY;
+            }
             if (clipboard::has_contents()) { labels[n] = "PASTE"; actions[n++] = E_PASTE; }
-            if (length > 0) { labels[n] = "CLEAR"; actions[n++] = E_CLEAR; }
+            if (length > 0) {
+                labels[n] = "SELECT ALL"; actions[n++] = E_ALL;
+                labels[n] = "CLEAR"; actions[n++] = E_CLEAR;
+            }
             labels[n] = "SAVE"; actions[n++] = E_SAVE;
             const int choice = context_menu(input::last_click_x(), input::last_click_y(), labels, n);
             if (choice < 0) continue;
-            if (actions[choice] == E_COPY) {
-                note[length] = '\0';
-                clipboard::set_text(note, length);
-                continue;
+            switch (actions[choice]) {
+            case E_COPY: copy_text(); break;
+            case E_CUT: cut_text(); break;
+            case E_PASTE: paste_text(); break;
+            case E_ALL: sel.select_all(length); cursor = length; break;
+            case E_CLEAR: length = 0; note[0] = '\0'; cursor = 0; sel.clear(); break;
+            default: menu_save = true; break;
             }
-            if (actions[choice] == E_CLEAR) {
-                length = 0;
-                note[0] = '\0';
-                to_bottom = true;
-                continue;
-            }
-            if (actions[choice] == E_PASTE) {
-                // Text is added as typed; a copied .txt file adds its contents.
-                const char* source = clipboard_as_text(true);
-                for (std::size_t i = 0; source[i] != '\0' && length < sizeof(note) - 1; ++i) {
-                    if (source[i] == '\n' || source[i] >= 32) note[length++] = source[i];
-                }
-                note[length] = '\0';
-                to_bottom = true;
-                continue;
-            }
-            menu_save = true;
+            if (!menu_save) continue;
         }
         const bool save_clicked = code == input::SC_MOUSE_CLICK &&
             in_rect(input::last_click_x(), input::last_click_y(),
@@ -885,28 +1030,24 @@ const char* notes_edit(const char* file_name, bool is_new) {
         }
         auto character = input::scancode_to_ascii(code);
         if (!character) continue;
-        if (*character == input::KEY_COPY || *character == input::KEY_CUT) {
-            // Ctrl+C copies the whole note; Ctrl+X cuts it.
-            note[length] = '\0';
-            clipboard::set_text(note, length);
-            if (*character == input::KEY_CUT) { length = 0; note[0] = '\0'; to_bottom = true; }
-            continue;
-        }
-        if (*character == input::KEY_PASTE) {
-            const char* source = clipboard_as_text(true);
-            for (std::size_t i = 0; source[i] != '\0' && length < sizeof(note) - 1; ++i)
-                if (source[i] == '\n' || source[i] >= 32) note[length++] = source[i];
-            note[length] = '\0';
-            to_bottom = true;
-            continue;
-        }
-        to_bottom = true;
+        if (*character == input::KEY_COPY) { copy_text(); continue; }
+        if (*character == input::KEY_CUT) { cut_text(); continue; }
+        if (*character == input::KEY_PASTE) { paste_text(); continue; }
+        if (*character == input::KEY_SELECT_ALL) { sel.select_all(length); cursor = length; continue; }
+        follow_cursor = true;
         if (*character == '\b') {
-            if (length > 0) note[--length] = '\0';
+            if (!sel.empty()) delete_selection();
+            else if (cursor > 0) {
+                for (std::size_t i = cursor; i <= length; ++i) note[i - 1] = note[i];
+                --cursor;
+                --length;
+            }
         } else if (*character == '\n') {
-            if (length < sizeof(note) - 1) note[length++] = '\n';
-        } else if (*character >= 32 && length < sizeof(note) - 1) {
-            note[length++] = *character;
+            delete_selection();
+            insert_char('\n');
+        } else if (*character >= 32) {
+            delete_selection();
+            insert_char(*character);
         }
     }
 }
