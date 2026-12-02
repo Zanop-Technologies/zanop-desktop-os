@@ -113,6 +113,7 @@ void paint_desktop(bool menu_open, compositor::Window* menu) {
     VGA::writer.clear_screen();
     fx::clear();                       // clickable areas are re-registered as things draw
     draw_background();
+    draw_desktop_items();
     draw_top_bar();
     draw_bottom_bar();
     if (menu_open && menu) {
@@ -238,6 +239,35 @@ void run() {
                     }
                 } else if (const char* app = app_at(click_x, click_y)) {
                     launch_app(app, menu_open, menu);
+                } else if (!bar_row && surface::graphics_available() &&
+                           click_y >= static_cast<int>(menubar::BAR_HEIGHT)) {
+                    // Desktop items: click opens, drag selects, Ctrl+click adds.
+                    struct Repaint { bool menu_open; compositor::Window* menu; } repaint{menu_open, &menu};
+                    const bool open_files = desktop_press(click_x, click_y, [](void* context) {
+                        auto* r = static_cast<Repaint*>(context);
+                        redraw(r->menu_open, r->menu);
+                    }, &repaint);
+                    if (open_files) launch_app("files", menu_open, menu);
+                }
+                continue;
+            }
+            if (sc == input::SC_MOUSE_RIGHT) {
+                const int rx = input::last_click_x();
+                const int ry = input::last_click_y();
+                const std::size_t sh = surface::pixel_height();
+                const bool on_bars = ry < static_cast<int>(menubar::BAR_HEIGHT) ||
+                                     ry >= static_cast<int>(sh > 56 ? sh - 56 : 0);
+                if (surface::graphics_available() && !on_bars && !menu_open &&
+                    g_dropdown == menubar::NONE && !app_at(rx, ry)) {
+                    const bool open_files = desktop_right_click(rx, ry);
+                    if (open_files) launch_app("files", menu_open, menu);
+                    else {
+                        redraw(menu_open, &menu);        // clears the menu first
+                        desktop_run_pending();
+                        redraw(menu_open, &menu);        // shows the change
+                        desktop_show_notice();
+                        redraw(menu_open, &menu);        // then removes the notice
+                    }
                 }
                 continue;
             }
@@ -251,6 +281,27 @@ void run() {
                 // desktop tile and Start menu use).
                 g_dropdown = menubar::NONE;
                 launch_app("terminal", menu_open, menu);
+                continue;
+            }
+            // Ctrl+V pastes what was copied onto the desktop.
+            const auto ascii = input::scancode_to_ascii(sc);
+            if (ascii && *ascii == input::KEY_COPY && !menu_open && g_dropdown == menubar::NONE) {
+                desktop_copy_selected();
+                redraw(menu_open, &menu);
+                desktop_show_notice();
+                redraw(menu_open, &menu);
+                continue;
+            }
+            if (ascii && *ascii == input::KEY_SELECT_ALL && !menu_open && g_dropdown == menubar::NONE) {
+                desktop_select_all();
+                redraw(menu_open, &menu);
+                continue;
+            }
+            if (ascii && *ascii == input::KEY_PASTE && !menu_open && g_dropdown == menubar::NONE) {
+                desktop_paste();
+                redraw(menu_open, &menu);
+                desktop_show_notice();
+                redraw(menu_open, &menu);
                 continue;
             }
             // Any keypress acknowledges the "install shortcut may be removed"
@@ -269,7 +320,7 @@ void run() {
                 g_dropdown = menubar::NONE;
                 redraw(menu_open, &menu);
             } else if (menu_open) {
-                if (auto ascii = input::scancode_to_ascii(sc)) {
+                if (ascii) {
                     if (const char* app = app_for_key(*ascii)) {
                         launch_app(app, menu_open, menu);
                     }

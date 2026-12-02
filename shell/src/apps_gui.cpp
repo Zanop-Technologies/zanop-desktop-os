@@ -4,8 +4,12 @@
 #include "taskbar.hpp"
 #include "legacy_shell.hpp"
 #include "pointer.hpp"
+#include "selection.hpp"
 #include "fx.hpp"
+#include "scrollbar.hpp"
 #include "wifi.hpp"
+#include "notes_files.hpp"
+#include "clipboard.hpp"
 #include "../../compositor/src/surface.hpp"
 #include "../../input/src/input.hpp"
 #include "../../login/src/login_screen.hpp"
@@ -99,6 +103,12 @@ bool in_rect(int px, int py, std::size_t x, std::size_t y, std::size_t w, std::s
            py >= static_cast<int>(y) && py < static_cast<int>(y + h);
 }
 
+// The window pop-up menus must stay inside (the desktop turns this off).
+// Without it a menu near the window's edge would leave a piece of itself on
+// the screen, because apps only repaint their own window.
+bool g_menu_limited = false;
+std::size_t g_menu_left = 0, g_menu_top = 0, g_menu_right = 0, g_menu_bottom = 0;
+
 AppFrame draw_frame(const char* title, const char* subtitle, bool dark_theme = false) {
     const std::size_t screen_width = surface::pixel_width();
     const std::size_t screen_height = surface::pixel_height();
@@ -107,6 +117,11 @@ AppFrame draw_frame(const char* title, const char* subtitle, bool dark_theme = f
     const std::size_t height = screen_height > 520 ? 440
         : (screen_height > 112 ? screen_height - 112 : screen_height);
     AppFrame frame{(screen_width - width) / 2, (screen_height - height) / 2, width, height};
+    g_menu_limited = true;
+    g_menu_left = frame.x;
+    g_menu_top = frame.y;
+    g_menu_right = frame.x + frame.width;
+    g_menu_bottom = frame.y + frame.height;
     fx::clear();                                   // a fresh screen: re-register what is clickable
     fx::add(frame.x + frame.width - 46, frame.y + 8, 40, 40);   // close square
 
@@ -119,11 +134,32 @@ AppFrame draw_frame(const char* title, const char* subtitle, bool dark_theme = f
     surface::fill_pixel_rect(frame.x + frame.width - 36, frame.y + 20, 14, 14, CORAL);
     surface::draw_text(frame.x + 24, frame.y + frame.height - 25,
                        "ESC BACK", dark_theme ? Color{172, 188, 198} : MUTED, 1);
-    // Every app builds its whole frame through draw_frame(), so flipping
-    // here is the single point that makes each app visible. Without it the
-    // apps drew into the back buffer and the user saw nothing at all.
-    surface::present();
+    // No flip here: the caller paints its content on top and flips once with
+    // present_frame(). Flipping the bare frame first showed an empty window
+    // for a moment on every redraw, which looked like a glitch on each click.
     return frame;
+}
+
+// Flips a finished app window to the display, once. The whole screen is
+// flipped, not just the window: hover and press highlights are painted straight
+// onto the display (see fx.hpp), and a highlight left on the desktop icon that
+// opened the app would stay behind if only the window area were redrawn.
+void present_frame(const AppFrame&) {
+    surface::present();
+}
+
+// Like input::read_scancode(), but key releases are swallowed. A release changes
+// nothing on screen, yet it used to redraw the whole window (every key press
+// makes two events). scancode_to_ascii() still sees them so Shift keeps working.
+std::uint8_t read_press() {
+    while (true) {
+        const std::uint8_t code = input::read_scancode();
+        if (code >= 0x80 && code < 0xE0) {
+            (void)input::scancode_to_ascii(code);
+            continue;
+        }
+        return code;
+    }
 }
 
 // True if `code` is a mouse click on the red close square draw_frame() paints
@@ -165,9 +201,57 @@ void draw_button(std::size_t x, std::size_t y, std::size_t w, const char* label)
     surface::draw_text(x + 10, y + 7, label, INK, 1);
 }
 
+// A small pop-up menu at the pointer (right-click). Shows `count` labels, waits,
+// and returns the index of the item clicked, or -1 if the person clicked
+// elsewhere, pressed ESC or right-clicked again. The caller redraws its screen
+// afterwards, which also removes the menu.
+int context_menu(int at_x, int at_y, const char* const* labels, std::size_t count) {
+    constexpr std::size_t ITEM_H = 26;
+    constexpr std::size_t WIDTH = 120;
+    const std::size_t height = count * ITEM_H;
+    const std::size_t hot_before = fx::hot_count;   // the menu's hover areas go away with it
+    auto forget_menu = [&]() {
+        fx::hot_count = hot_before;
+        if (fx::cur >= static_cast<int>(hot_before)) fx::cur = -1;
+    };
+    std::size_t x = at_x > 0 ? static_cast<std::size_t>(at_x) : 0;
+    std::size_t y = at_y > 0 ? static_cast<std::size_t>(at_y) : 0;
+    if (x + WIDTH + 6 > surface::pixel_width()) x = surface::pixel_width() - WIDTH - 6;
+    if (y + height + 6 > surface::pixel_height()) y = surface::pixel_height() - height - 6;
+    if (g_menu_limited) {
+        // Keep clear of the window's outer 12 pixels (frame and shadow), which
+        // apps do not repaint when the menu closes.
+        constexpr std::size_t MARGIN = 12;
+        if (x + WIDTH + MARGIN > g_menu_right) x = g_menu_right > WIDTH + MARGIN ? g_menu_right - WIDTH - MARGIN : 0;
+        if (y + height + MARGIN > g_menu_bottom) y = g_menu_bottom > height + MARGIN ? g_menu_bottom - height - MARGIN : 0;
+        if (x < g_menu_left + MARGIN) x = g_menu_left + MARGIN;
+        if (y < g_menu_top + 60) y = g_menu_top + 60;
+    }
+    surface::fill_pixel_rect(x + 4, y + 4, WIDTH, height, {7, 16, 25});      // shadow
+    surface::fill_pixel_rect(x - 2, y - 2, WIDTH + 4, height + 4, TEAL);     // border
+    for (std::size_t i = 0; i < count; ++i) {
+        surface::fill_pixel_rect(x, y + i * ITEM_H, WIDTH, ITEM_H, {232, 240, 242});
+        surface::draw_text(x + 12, y + i * ITEM_H + 8, labels[i], INK, 1);
+        fx::add(x, y + i * ITEM_H, WIDTH, ITEM_H);
+    }
+    surface::present_rect(x - 2, y - 2, WIDTH + 10, height + 10);
+    while (true) {
+        const std::uint8_t code = read_press();
+        if (code == input::SC_MOUSE_CLICK) {
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            for (std::size_t i = 0; i < count; ++i)
+                if (in_rect(cx, cy, x, y + i * ITEM_H, WIDTH, ITEM_H)) { forget_menu(); return static_cast<int>(i); }
+            forget_menu();
+            return -1;
+        }
+        if (code == input::SC_MOUSE_RIGHT || code == 0x01) { forget_menu(); return -1; }
+    }
+}
+
 // Waits for a key press or a mouse click (the pointer is handled by the input layer).
 UiEvent wait_ui_event() {
-    const std::uint8_t code = input::read_scancode();
+    const std::uint8_t code = read_press();
     if (code == input::SC_MOUSE_CLICK) return {true, 0, input::last_click_x(), input::last_click_y()};
     return {false, code, 0, 0};
 }
@@ -322,12 +406,54 @@ bool evaluate(const char* expression, char* result, std::size_t capacity) {
     return true;
 }
 
+// What a paste puts into a text box: copied text; a copied file's contents when
+// `file_contents` is set; otherwise the path of a copied file or folder.
+const char* clipboard_as_text(bool file_contents) {
+    using namespace clipboard;
+    if (current.kind == Kind::Text) return current.text;
+    if (current.kind != Kind::Entry) return "";
+    if (file_contents && !current.is_directory) {
+        const char* content = FS::read_file(current.path);
+        return content != nullptr ? content : "";
+    }
+    if (current.entry_count > 1) {            // several paths, separated by spaces
+        static char joined[clipboard::MAX_ENTRIES * (clipboard::PATH_CAPACITY + 1)];
+        std::size_t o = 0;
+        for (std::size_t i = 0; i < current.entry_count; ++i) {
+            if (i) joined[o++] = ' ';
+            for (std::size_t k = 0; current.paths[i][k] != '\0'; ++k) joined[o++] = current.paths[i][k];
+        }
+        joined[o] = '\0';
+        return joined;
+    }
+    return current.path;
+}
+
+// Pastes into the calculator's expression; only 0-9 + - * / are kept.
+void calc_paste(char* expression, std::size_t capacity) {
+    if (clipboard::current.kind == clipboard::Kind::Entry && clipboard::current.is_directory) return;
+    const char* source = clipboard_as_text(true);
+    std::size_t length = text_length(expression);
+    for (std::size_t i = 0; source[i] != '\0' && length + 1 < capacity; ++i) {
+        const char c = source[i];
+        if ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '*' || c == '/') expression[length++] = c;
+    }
+    expression[length] = '\0';
+}
+
+// Removes the selected part of the calculator's expression.
+void erase_selection(char* expression, selection::Range& sel) {
+    selection::erase(expression, text_length(expression), sel);
+}
+
 void draw_calculator() {
     char expression[32];
     char result[32];
     clear_text(expression, sizeof(expression));
     clear_text(result, sizeof(result));
     bool has_result = false;
+    selection::Range sel;                    // part of the expression picked by dragging
+    bool dragging = false;
     const char* keys[] = {"7", "8", "9", "/", "4", "5", "6", "*",
                           "1", "2", "3", "-", "0", "", "=", "+"};
     while (true) {
@@ -340,6 +466,14 @@ void draw_calculator() {
             ? (frame.width - 100) / surface::text_advance(1) : 1;
         const std::size_t length = text_length(expression);
         const std::size_t offset = length > columns ? length - columns : 0;
+        sel.clamp(length);
+        if (!sel.empty()) {
+            const std::size_t adv = surface::text_advance(1);
+            const std::size_t lo = sel.lo() > offset ? sel.lo() - offset : 0;
+            const std::size_t hi = sel.hi() > offset ? sel.hi() - offset : 0;
+            if (hi > lo) surface::fill_pixel_rect(frame.x + 50 + lo * adv, frame.y + 119,
+                                                  (hi - lo) * adv, 17, {170, 214, 210});
+        }
         surface::draw_text(frame.x + 50, frame.y + 122,
                            expression[0] ? expression + offset : "0", INK, 1);
         if (has_result) {
@@ -360,9 +494,65 @@ void draw_calculator() {
             surface::draw_text(x + key_width / 2 - 3, y + 17, keys[index], INK, 1);
         }
 
-        surface::present();
-        std::uint8_t code = input::read_scancode();
+        present_frame(frame);
+        auto index_at_pointer = [&]() -> std::size_t {
+            const std::size_t adv = surface::text_advance(1);
+            const int rel = pointer::cursor_x - static_cast<int>(frame.x + 50);
+            std::size_t at = rel <= 0 ? 0 : (static_cast<std::size_t>(rel) + adv / 2) / adv;
+            at += offset;
+            return at > length ? length : at;
+        };
+        std::uint8_t code = 0;
+        while (true) {
+            if (dragging) {
+                (void)input::try_read_scancode();
+                if (!pointer::left_down) { dragging = false; break; }
+                const std::size_t at = index_at_pointer();
+                if (at != sel.caret) { sel.extend(at); break; }
+                continue;
+            }
+            code = read_press();
+            break;
+        }
+        if (code == 0) continue;
         if (code == 0x01 || is_close_click(frame, code)) return;
+        if (code == input::SC_MOUSE_CLICK &&
+            in_rect(input::last_click_x(), input::last_click_y(), frame.x + 32, frame.y + 112,
+                    frame.width - 64, 28)) {
+            // Press on the typed numbers: dragging selects part of them.
+            sel.start(index_at_pointer());
+            dragging = true;
+            continue;
+        }
+        if (code == input::SC_MOUSE_RIGHT) {
+            // Right-click: copy what is typed or the answer, paste numbers and
+            // signs, or clear. Only 0-9 + - * / are kept when pasting.
+            enum { C_SEL, C_EXPR, C_RESULT, C_PASTE, C_CLEAR };
+            const char* labels[5];
+            int actions[5];
+            std::size_t n = 0;
+            if (!sel.empty()) { labels[n] = "COPY SELECTION"; actions[n++] = C_SEL; }
+            if (expression[0]) { labels[n] = "COPY EXPRESSION"; actions[n++] = C_EXPR; }
+            if (has_result && result[0] != 'E') { labels[n] = "COPY RESULT"; actions[n++] = C_RESULT; }
+            if (clipboard::has_contents()) { labels[n] = "PASTE"; actions[n++] = C_PASTE; }
+            if (expression[0]) { labels[n] = "CLEAR"; actions[n++] = C_CLEAR; }
+            if (n == 0) continue;
+            const int choice = context_menu(input::last_click_x(), input::last_click_y(), labels, n);
+            if (choice < 0) continue;
+            if (actions[choice] == C_SEL) clipboard::set_text(expression + sel.lo(), sel.length());
+            else if (actions[choice] == C_EXPR) clipboard::set_text(expression, text_length(expression));
+            else if (actions[choice] == C_RESULT) clipboard::set_text(result, text_length(result));
+            else if (actions[choice] == C_CLEAR) {
+                clear_text(expression, sizeof(expression));
+                sel.clear();
+                has_result = false;
+            } else {
+                if (!sel.empty()) erase_selection(expression, sel);
+                calc_paste(expression, sizeof(expression));
+                has_result = false;
+            }
+            continue;
+        }
         std::optional<char> character;
         if (code == input::SC_MOUSE_CLICK) {
             const int cx = input::last_click_x();
@@ -387,7 +577,30 @@ void draw_calculator() {
             character = input::scancode_to_ascii(code);
         }
         if (!character) continue;
+        if (*character == input::KEY_COPY || *character == input::KEY_CUT) {
+            // Ctrl+C copies the answer (or what is typed); Ctrl+X cuts what is typed.
+            if (!sel.empty()) clipboard::set_text(expression + sel.lo(), sel.length());
+            else if (*character == input::KEY_COPY && has_result && result[0] != 'E')
+                clipboard::set_text(result, text_length(result));
+            else if (expression[0]) clipboard::set_text(expression, text_length(expression));
+            if (*character == input::KEY_CUT && !sel.empty()) {
+                erase_selection(expression, sel);
+                has_result = false;
+            } else if (*character == input::KEY_CUT && expression[0]) {
+                clear_text(expression, sizeof(expression));
+                has_result = false;
+            }
+            continue;
+        }
+        if (*character == input::KEY_SELECT_ALL) { sel.select_all(text_length(expression)); continue; }
+        if (*character == input::KEY_PASTE) {
+            if (!sel.empty()) erase_selection(expression, sel);
+            calc_paste(expression, sizeof(expression));
+            has_result = false;
+            continue;
+        }
         if (*character == '\n') {
+            sel.clear();
             has_result = evaluate(expression, result, sizeof(result));
             if (!has_result) {
                 const char* error = "ERROR";
@@ -397,31 +610,334 @@ void draw_calculator() {
             }
         } else if (*character == '\b') {
             const std::size_t length = text_length(expression);
-            if (length > 0) expression[length - 1] = '\0';
+            if (!sel.empty()) erase_selection(expression, sel);
+            else if (length > 0) expression[length - 1] = '\0';
             has_result = false;
         } else if (((*character >= '0' && *character <= '9') ||
                     *character == '+' || *character == '-' || *character == '*' ||
-                    *character == '/') && text_length(expression) < sizeof(expression) - 1) {
+                    *character == '/') && text_length(expression) - sel.length() < sizeof(expression) - 1) {
+            // Typing over a selection replaces it where it was.
+            std::size_t at = text_length(expression);
+            if (!sel.empty()) { at = sel.lo(); erase_selection(expression, sel); }
             const std::size_t length = text_length(expression);
-            expression[length] = *character;
-            expression[length + 1] = '\0';
+            for (std::size_t i = length + 1; i > at; --i) expression[i] = expression[i - 1];
+            expression[at] = *character;
             has_result = false;
         }
     }
 }
 
-void draw_notes() {
-    char note[256];
+// -- NOTES ------------------------------------------------------------------
+// One note per .txt file in /home/DOCS. The list screen picks a note (or
+// makes, renames or deletes one); the editor edits a single note. The file the
+// app always used (note.txt) is simply the first note, so nothing is lost.
+constexpr const char* NOTES_DIR = "/home/DOCS";
+constexpr std::size_t NOTES_MAX = 32;
+constexpr std::size_t NOTE_SIZE = 256;     // the file system holds 255 characters per file
+
+struct NoteList {
+    char names[NOTES_MAX][notes_files::NAME_CAPACITY];
+    std::size_t count;
+};
+
+void notes_path(char* out, std::size_t capacity, const char* file_name) {
+    std::size_t length = 0;
+    for (const char* p = NOTES_DIR; *p && length + 1 < capacity; ++p) out[length++] = *p;
+    if (length + 1 < capacity) out[length++] = '/';
+    for (std::size_t i = 0; file_name[i] && length + 1 < capacity; ++i) out[length++] = file_name[i];
+    out[length] = '\0';
+}
+
+// Notes written by the old Notes app may sit in the root as /note.txt; copy
+// that into the notes folder once (the original is left alone).
+void notes_migrate_legacy() {
+    if (FS::read_file("/home/DOCS/NOTE.TXT") != nullptr) return;
+    if (const char* old_note = FS::read_file("/note.txt")) FS::create_file("/home/DOCS/NOTE.TXT", old_note);
+}
+
+const char* paste_into(const char* dir);   // defined with the Files app below
+const char* count_message(std::size_t n, const char* what, const char* tail = "",
+                          char* buffer = nullptr, std::size_t capacity = 0);
+
+// True if what is on the clipboard can go into the notes folder: some text, or
+// a .txt file (folders and other files are not notes).
+bool notes_can_paste() {
+    using namespace clipboard;
+    if (current.kind == Kind::Text) return true;
+    if (current.kind != Kind::Entry) return false;
+    for (std::size_t i = 0; i < current.entry_count; ++i)
+        if (current.directories[i] || !notes_files::has_txt_extension(base_name(current.paths[i]))) return false;
+    return current.entry_count > 0;
+}
+
+void notes_load_list(NoteList& list) {
+    list.count = 0;
+    const std::size_t entries = FS::directory_entry_count(NOTES_DIR);
+    for (std::size_t index = 0; index < entries && list.count < NOTES_MAX; ++index) {
+        FS::DirectoryEntry entry{};
+        if (!FS::directory_entry(NOTES_DIR, index, entry)) continue;
+        if (entry.is_directory || !notes_files::has_txt_extension(entry.name)) continue;
+        std::size_t k = 0;
+        for (; entry.name[k] && k + 1 < notes_files::NAME_CAPACITY; ++k) list.names[list.count][k] = entry.name[k];
+        list.names[list.count][k] = '\0';
+        ++list.count;
+    }
+    notes_files::sort_names(list.names, list.count);
+}
+
+// Asks for a note name. `name` holds the starting text and receives the result
+// (without ".txt"). Returns false if cancelled. `existing` is checked so two
+// notes never share a name (`keep` is the note being renamed, which may keep its own).
+bool notes_prompt_name(const char* title, char* name, std::size_t capacity,
+                       const NoteList& existing, const char* keep) {
+    const char* error = nullptr;
+    while (true) {
+        AppFrame frame = draw_frame("NOTES", title);
+        surface::fill_pixel_rect(frame.x + 28, frame.y + 112, frame.width - 56,
+                                 frame.height - 164, {250, 249, 239});
+        surface::draw_text(frame.x + 46, frame.y + 132, "NAME", MUTED, 1);
+        const std::size_t length = text_length(name);
+        surface::fill_pixel_rect(frame.x + 46, frame.y + 152, 300, 30, {218, 231, 233});
+        surface::draw_text(frame.x + 56, frame.y + 160, name, INK, 2);
+        surface::fill_pixel_rect(frame.x + 56 + length * 12, frame.y + 160, 2, 16, TEAL);
+        surface::draw_text(frame.x + 356, frame.y + 160, ".TXT", MUTED, 2);
+        surface::draw_text(frame.x + 46, frame.y + 206,
+                           "LETTERS, NUMBERS, - AND _   UP TO 12 CHARACTERS", MUTED, 1);
+        surface::draw_text(frame.x + 46, frame.y + 226, "ENTER OK   ESC CANCEL", MUTED, 1);
+        draw_button(frame.x + 46, frame.y + 256, 64, "OK");
+        draw_button(frame.x + 122, frame.y + 256, 88, "CANCEL");
+        if (error) surface::draw_text(frame.x + 46, frame.y + frame.height - 55, error, CORAL, 1);
+        present_frame(frame);
+
+        const std::uint8_t code = read_press();
+        if (code == 0x01 || is_close_click(frame, code)) return false;
+        std::optional<char> character;
+        if (code == input::SC_MOUSE_CLICK) {
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            if (in_rect(cx, cy, frame.x + 46, frame.y + 256, 64, 26)) character = '\n';
+            else if (in_rect(cx, cy, frame.x + 122, frame.y + 256, 88, 26)) return false;
+        } else {
+            character = input::scancode_to_ascii(code);
+        }
+        if (!character) continue;
+        error = nullptr;
+        if (*character == input::KEY_COPY || *character == input::KEY_CUT) {
+            clipboard::set_text(name, length);
+            if (*character == input::KEY_CUT) clear_text(name, capacity);
+            continue;
+        }
+        if (*character == input::KEY_PASTE) {
+            const char* source = clipboard::current.kind == clipboard::Kind::Entry
+                ? clipboard::base_name(clipboard::current.path) : clipboard_as_text(false);
+            std::size_t at = length;
+            for (std::size_t i = 0; source[i] != '\0' && at < notes_files::MAX_BASE && at + 1 < capacity; ++i) {
+                if (source[i] == '.' && clipboard::current.kind == clipboard::Kind::Entry) break;  // leave off ".TXT"
+                if (notes_files::valid_char(source[i])) name[at++] = source[i];
+            }
+            name[at] = '\0';
+            continue;
+        }
+        if (*character == '\n') {
+            if (!notes_files::valid_base_name(name)) {
+                error = length == 0 ? "TYPE A NAME FIRST" : "ONLY LETTERS, NUMBERS, - AND _";
+                continue;
+            }
+            char file_name[notes_files::NAME_CAPACITY];
+            notes_files::make_file_name(name, file_name, sizeof(file_name));
+            const bool is_keep = keep && notes_files::equal_ignore_case(file_name, keep);
+            if (!is_keep && notes_files::find_name(existing.names, existing.count, file_name) >= 0) {
+                error = "A NOTE WITH THAT NAME EXISTS";
+                continue;
+            }
+            return true;
+        } else if (*character == '\b') {
+            if (length > 0) name[length - 1] = '\0';
+        } else if (length < notes_files::MAX_BASE && length + 1 < capacity &&
+                   notes_files::valid_char(*character)) {
+            name[length] = *character;
+            name[length + 1] = '\0';
+        } else if (length >= notes_files::MAX_BASE) {
+            error = "NAMES CAN BE 12 CHARACTERS AT MOST";
+        }
+    }
+}
+
+// -- scrollbar shared by the lists (Files, Notes) ---------------------------
+// Lists show 8 rows at a time. The scrollbar sits at the right edge of the
+// list, from the first row down: an arrow button at each end and a track with
+// a thumb between them. See scrollbar.hpp for the arithmetic.
+constexpr std::size_t SB_HEIGHT = 232;
+constexpr std::size_t LIST_ROWS = 8;
+
+std::size_t list_row_width(const AppFrame& frame, std::size_t total) {
+    return frame.width - (total > LIST_ROWS ? 108 : 80);
+}
+
+// Draws a scrollbar `h` pixels tall at (x, y) for `total` rows of which
+// `visible` show, the first being `first`. Nothing if everything fits.
+void draw_scrollbar(std::size_t x, std::size_t y, std::size_t h, std::size_t total,
+                    std::size_t visible, std::size_t first) {
+    if (total <= visible) return;
+    const std::size_t track_y = y + 22;
+    const std::size_t track_h = h - 44;
+    surface::fill_pixel_rect(x, track_y, 20, track_h, {226, 224, 212});
+    const std::size_t thumb_h = scrollbar::thumb_height(track_h, total, visible);
+    const std::size_t thumb_y = track_y + scrollbar::thumb_offset(track_h, total, visible, first);
+    surface::fill_pixel_rect(x + 2, thumb_y, 16, thumb_h, {83, 160, 150});
+    draw_button(x, y, 20, "");
+    draw_button(x, y + h - 20, 20, "");
+    // Little triangles: the bitmap font has no arrow glyphs.
+    for (std::size_t i = 0; i < 4; ++i) {
+        surface::fill_pixel_rect(x + 9 - i, y + 6 + i, 2 + 2 * i, 1, INK);
+        surface::fill_pixel_rect(x + 9 - i, y + h - 7 - i, 2 + 2 * i, 1, INK);
+    }
+    fx::add(x, y, 20, 20);
+    fx::add(x, y + h - 20, 20, 20);
+}
+
+// A click at (cx, cy): if it hit that scrollbar, scrolls `first` and returns true.
+bool scrollbar_click(std::size_t x, std::size_t y, std::size_t h, int cx, int cy,
+                     std::size_t total, std::size_t visible, std::size_t& first) {
+    if (total <= visible || !in_rect(cx, cy, x, y, 20, h)) return false;
+    const std::size_t last = scrollbar::max_first(total, visible);
+    if (cy < static_cast<int>(y + 22)) {
+        if (first > 0) --first;
+    } else if (cy >= static_cast<int>(y + h - 22)) {
+        if (first < last) ++first;
+    } else {
+        first = scrollbar::first_for_click(h - 44, total, visible,
+                                           static_cast<std::size_t>(cy) - (y + 22));
+    }
+    return true;
+}
+
+// One notch of the mouse wheel moves `first` by three rows.
+void wheel_scroll(std::uint8_t code, std::size_t total, std::size_t visible, std::size_t& first) {
+    if (total <= visible) return;
+    const std::size_t last = scrollbar::max_first(total, visible);
+    if (code == input::SC_WHEEL_UP) first = first > 3 ? first - 3 : 0;
+    else first = first + 3 > last ? last : first + 3;
+}
+
+void draw_list_scrollbar(const AppFrame& frame, std::size_t total, std::size_t first) {
+    draw_scrollbar(frame.x + frame.width - 60, frame.y + 154, SB_HEIGHT, total, LIST_ROWS, first);
+}
+
+// Keeps the selection inside the rows that are showing.
+void keep_selection_visible(std::size_t first, std::size_t& selected) {
+    if (selected < first) selected = first;
+    if (selected >= first + LIST_ROWS) selected = first + LIST_ROWS - 1;
+}
+
+bool list_scrollbar_click(const AppFrame& frame, int cx, int cy, std::size_t total,
+                          std::size_t& first, std::size_t& selected) {
+    if (!scrollbar_click(frame.x + frame.width - 60, frame.y + 154, SB_HEIGHT, cx, cy,
+                         total, LIST_ROWS, first)) return false;
+    keep_selection_visible(first, selected);
+    return true;
+}
+
+// One notch of the mouse wheel over a list: three rows.
+void list_wheel(std::uint8_t code, std::size_t total, std::size_t& first, std::size_t& selected) {
+    wheel_scroll(code, total, LIST_ROWS, first);
+    keep_selection_visible(first, selected);
+}
+
+// Edits one note. Returns the status text to show on the list ("" for none).
+constexpr std::size_t NOTE_EDIT_COLS = 63;   // characters per row in the note editor
+
+// The row and column where position `upto` (between characters) is drawn.
+void edit_position(const char* text, std::size_t length, std::size_t upto,
+                   std::size_t& row, std::size_t& col) {
+    row = 0;
+    col = 0;
+    for (std::size_t i = 0; i < upto && i < length; ++i) {
+        if (text[i] == '\n') { ++row; col = 0; continue; }
+        if (col == NOTE_EDIT_COLS) { ++row; col = 0; }
+        ++col;
+    }
+    if (upto < length && text[upto] != '\n' && col == NOTE_EDIT_COLS) { ++row; col = 0; }
+}
+
+// The position nearest to a row and column of the note editor.
+std::size_t edit_index_at(const char* text, std::size_t length, std::size_t target_row, std::size_t target_col) {
+    std::size_t r = 0, c = 0;
+    for (std::size_t i = 0; i <= length; ++i) {
+        if (r == target_row && c >= target_col) return i;
+        if (i == length) break;
+        if (text[i] == '\n') {
+            ++r;
+            c = 0;
+            if (r > target_row) return i;
+            continue;
+        }
+        if (c == NOTE_EDIT_COLS) {
+            ++r;
+            c = 0;
+            if (r > target_row) return i;
+            if (r == target_row && c >= target_col) return i;
+        }
+        ++c;
+    }
+    return length;
+}
+
+const char* notes_edit(const char* file_name, bool is_new) {
+    char path[48];
+    notes_path(path, sizeof(path), file_name);
+    char note[NOTE_SIZE];
     clear_text(note, sizeof(note));
     std::size_t length = 0;
-    const char* saved_note = FS::read_file("/home/DOCS/NOTE.TXT");
-    if (saved_note == nullptr) saved_note = FS::read_file("/note.txt");
-    while (saved_note && saved_note[length] != '\0' && length < sizeof(note) - 1) {
-        note[length] = saved_note[length];
-        ++length;
+    if (!is_new) {
+        const char* saved_note = FS::read_file(path);
+        while (saved_note && saved_note[length] != '\0' && length < sizeof(note) - 1) {
+            note[length] = saved_note[length];
+            ++length;
+        }
+    }
+    char subtitle[64];
+    {
+        const char* lead = "TYPE A NOTE - SAVE OR ESC WRITES ";
+        std::size_t n = 0;
+        for (; lead[n]; ++n) subtitle[n] = lead[n];
+        for (std::size_t i = 0; file_name[i] && n + 1 < sizeof(subtitle); ++i) subtitle[n++] = file_name[i];
+        subtitle[n] = '\0';
     }
     bool saved = false;
+    const char* result = "";
+    constexpr std::size_t EDIT_COLS = NOTE_EDIT_COLS;   // characters per row
+    constexpr std::size_t EDIT_ROWS = 13;   // rows showing at once
+    std::size_t view_first = 0;             // first row showing
+    std::size_t cursor = length;            // where typing goes (between characters)
+    selection::Range sel;                   // the selected text, if any
+    bool follow_cursor = true;              // scroll so the cursor is showing
+    bool dragging = false;                  // the left button is held after pressing in the text
+    unsigned drag_tick = 0;                 // paces scrolling while dragging above or below the text
     while (true) {
+      desktop-mouse-ui
+        // How many rows the note takes (newlines and wrapping).
+        std::size_t total_rows = 1;
+        {
+            std::size_t col = 0;
+            for (std::size_t index = 0; index < length; ++index) {
+                if (note[index] == '\n') { ++total_rows; col = 0; continue; }
+                if (col == EDIT_COLS) { ++total_rows; col = 0; }
+                ++col;
+            }
+        }
+        const std::size_t last_first = scrollbar::max_first(total_rows, EDIT_ROWS);
+        if (cursor > length) cursor = length;
+        sel.clamp(length);
+        std::size_t caret_row = 0, caret_col = 0;
+        edit_position(note, length, cursor, caret_row, caret_col);
+        if (follow_cursor) {
+            if (caret_row < view_first) view_first = caret_row;
+            else if (caret_row >= view_first + EDIT_ROWS) view_first = caret_row + 1 - EDIT_ROWS;
+        }
+        follow_cursor = false;
+        if (view_first > last_first) view_first = last_first;
+      
         AppFrame frame = draw_frame("NOTES", "TYPE A NOTE - SAVE OR ESC WRITES NOTE.TXT");
         if (!saved && frame.width > 56 && frame.height > 164)
             fx::add_text(frame.x + 28, frame.y + 112, frame.width - 56, frame.height - 164);
@@ -430,48 +946,550 @@ void draw_notes() {
 
         std::size_t row = 0;
         std::size_t column = 0;
-        char line[64];
-        clear_text(line, sizeof(line));
-        for (std::size_t index = 0; index <= length; ++index) {
-            if (note[index] == '\n' || note[index] == '\0' || column == sizeof(line) - 1) {
-                line[column] = '\0';
-                surface::draw_text(frame.x + 46, frame.y + 130 + row * 20, line, INK, 1);
-                ++row;
-                column = 0;
-                line[0] = '\0';
-                if (note[index] == '\0' || row > 13) break;
-            } else {
-                line[column++] = note[index];
+        std::size_t row_first = 0;              // index of the first character in this row
+        char line[EDIT_COLS + 1];
+        auto flush_row = [&](bool ends_with_newline) {
+            if (row < view_first || row >= view_first + EDIT_ROWS) return;
+            line[column] = '\0';
+            const std::size_t row_y = frame.y + 130 + (row - view_first) * 20;
+            // Selected characters get a highlight behind them.
+            for (std::size_t k = 0; k <= column; ++k) {
+                const bool in_sel = k < column ? sel.contains(row_first + k)
+                                               : (ends_with_newline && sel.contains(row_first + k));
+                if (!in_sel) continue;
+                std::size_t end = k;
+                while (end + 1 <= column && (end + 1 < column ? sel.contains(row_first + end + 1)
+                                                              : (ends_with_newline && sel.contains(row_first + end + 1)))) ++end;
+                surface::fill_pixel_rect(frame.x + 46 + k * 6, row_y - 3, (end - k + 1) * 6, 17, {170, 214, 210});
+                k = end;
             }
+            surface::draw_text(frame.x + 46, row_y, line, INK, 1);
+        };
+        for (std::size_t index = 0; index < length; ++index) {
+            if (note[index] == '\n') { flush_row(true); ++row; column = 0; row_first = index + 1; continue; }
+            if (column == EDIT_COLS) { flush_row(false); ++row; column = 0; row_first = index; }
+            line[column++] = note[index];
         }
-        if (!saved && row < 14) {
-            surface::fill_pixel_rect(frame.x + 46 + column * 6, frame.y + 130 + row * 20,
+        flush_row(false);
+        if (!saved && caret_row >= view_first && caret_row < view_first + EDIT_ROWS && sel.empty()) {
+            surface::fill_pixel_rect(frame.x + 46 + caret_col * 6, frame.y + 130 + (caret_row - view_first) * 20,
                                      2, 10, TEAL);
         }
+        draw_scrollbar(frame.x + frame.width - 56, frame.y + 120, 260, total_rows, EDIT_ROWS, view_first);
         if (saved) surface::draw_text(frame.x + 46, frame.y + frame.height - 55,
-                                     "SAVED TO NOTE.TXT - PRESS A KEY", TEAL, 1);
-        else draw_button(frame.x + frame.width - 110, frame.y + frame.height - 46, 80, "SAVE");
-        surface::present();
+                                     result[0] == 'S' ? "SAVED - PRESS A KEY" : result,
+                                     result[0] == 'S' ? TEAL : CORAL, 1);
+        else {
+            draw_button(frame.x + frame.width - 110, frame.y + frame.height - 46, 80, "SAVE");
+            surface::draw_text(frame.x + 46, frame.y + frame.height - 40,
+                               sel.empty() ? "DRAG TO SELECT TEXT   CTRL+A ALL   CTRL+C COPY"
+                                           : "CTRL+C COPY   CTRL+X CUT   TYPE TO REPLACE", MUTED, 1);
+        }
+        present_frame(frame);
 
-        std::uint8_t code = input::read_scancode();
-        if (saved) return;
+        // The text under a pointer position, as a character index.
+        auto index_at_pointer = [&]() -> std::size_t {
+            const int rel_y = pointer::cursor_y - static_cast<int>(frame.y + 130);
+            std::size_t target_row = view_first;
+            if (rel_y >= 0) target_row = view_first + static_cast<std::size_t>(rel_y) / 20;
+            if (target_row > view_first + EDIT_ROWS - 1) target_row = view_first + EDIT_ROWS - 1;
+            const int rel_x = pointer::cursor_x - static_cast<int>(frame.x + 46);
+            std::size_t target_col = rel_x <= 0 ? 0 : static_cast<std::size_t>(rel_x + 3) / 6;
+            if (target_col > EDIT_COLS) target_col = EDIT_COLS;
+            return edit_index_at(note, length, target_row, target_col);
+        };
+
+        std::uint8_t code = 0;
+        while (true) {
+            if (dragging && !saved) {
+                // The button is held after pressing in the text: dragging selects.
+                (void)input::try_read_scancode();
+                if (!pointer::left_down) {
+                    dragging = false;
+                    if (sel.empty()) sel.clear();
+                    break;
+                }
+                const int top = static_cast<int>(frame.y + 130);
+                const int bottom = top + static_cast<int>(EDIT_ROWS * 20);
+                if (pointer::cursor_y < top && view_first > 0 && ++drag_tick % 30000 == 0) { --view_first; break; }
+                if (pointer::cursor_y > bottom && view_first < last_first && ++drag_tick % 30000 == 0) { ++view_first; break; }
+                const std::size_t at = index_at_pointer();
+                if (at != sel.caret) { sel.extend(at); cursor = at; break; }
+                continue;
+            }
+            code = read_press();
+            break;
+        }
+        if (saved) return result[0] == 'S' ? "NOTE SAVED" : result;
+        if (code == 0) continue;
+        // Scrolling: mouse wheel, scrollbar clicks and Up/Down arrow keys move
+        // the view; typing brings the cursor back into view.
+        if (code == input::SC_WHEEL_UP || code == input::SC_WHEEL_DOWN) {
+            wheel_scroll(code, total_rows, EDIT_ROWS, view_first);
+            continue;
+        }
+        if (code == input::SC_MOUSE_CLICK &&
+            scrollbar_click(frame.x + frame.width - 56, frame.y + 120, 260,
+                            input::last_click_x(), input::last_click_y(),
+                            total_rows, EDIT_ROWS, view_first)) continue;
+        if (code == input::SC_MOUSE_CLICK &&
+            in_rect(input::last_click_x(), input::last_click_y(), frame.x + 40, frame.y + 120,
+                    frame.width - 100, EDIT_ROWS * 20 + 6)) {
+            // A press in the text puts the cursor there and starts a selection.
+            cursor = index_at_pointer();
+            sel.start(cursor);
+            dragging = true;
+            drag_tick = 0;
+            continue;
+        }
+        if (auto arrow = input::decode_arrow_key(code)) {
+            if (*arrow == input::ArrowKey::Up && view_first > 0) --view_first;
+            else if (*arrow == input::ArrowKey::Down && view_first < last_first) ++view_first;
+            else if (*arrow == input::ArrowKey::Left) {
+                cursor = !sel.empty() ? sel.lo() : (cursor > 0 ? cursor - 1 : 0);
+                sel.clear();
+                follow_cursor = true;
+            } else if (*arrow == input::ArrowKey::Right) {
+                cursor = !sel.empty() ? sel.hi() : (cursor < length ? cursor + 1 : length);
+                sel.clear();
+                follow_cursor = true;
+            }
+            continue;
+        }
+        auto delete_selection = [&]() {
+            if (sel.empty()) return;
+            length = selection::erase(note, length, sel);
+            cursor = sel.caret;
+            sel.clear();
+        };
+        auto insert_char = [&](char c) {
+            if (length + 1 >= sizeof(note)) return;
+            for (std::size_t i = length; i > cursor; --i) note[i] = note[i - 1];
+            note[cursor++] = c;
+            note[++length] = '\0';
+        };
+        auto copy_text = [&]() {
+            note[length] = '\0';
+            if (!sel.empty()) clipboard::set_text(note + sel.lo(), sel.length());
+            else clipboard::set_text(note, length);
+        };
+        auto paste_text = [&]() {
+            delete_selection();
+            const char* source = clipboard_as_text(true);
+            for (std::size_t i = 0; source[i] != '\0'; ++i)
+                if (source[i] == '\n' || source[i] >= 32) insert_char(source[i]);
+            follow_cursor = true;
+        };
+        auto cut_text = [&]() {
+            copy_text();
+            if (sel.empty()) { length = 0; note[0] = '\0'; cursor = 0; }   // nothing selected: cut everything
+            else delete_selection();
+            follow_cursor = true;
+        };
+        bool menu_save = false;
+        if (code == input::SC_MOUSE_RIGHT) {
+            // Right-click in the editor: copy, cut, paste, select all, clear or save.
+            enum { E_COPY, E_CUT, E_PASTE, E_ALL, E_CLEAR, E_SAVE };
+            const char* labels[7];
+            int actions[7];
+            std::size_t n = 0;
+            if (!sel.empty()) {
+                labels[n] = "COPY"; actions[n++] = E_COPY;
+                labels[n] = "CUT"; actions[n++] = E_CUT;
+            } else if (length > 0) {
+                labels[n] = "COPY ALL"; actions[n++] = E_COPY;
+            }
+            if (clipboard::has_contents()) { labels[n] = "PASTE"; actions[n++] = E_PASTE; }
+            if (length > 0) {
+                labels[n] = "SELECT ALL"; actions[n++] = E_ALL;
+                labels[n] = "CLEAR"; actions[n++] = E_CLEAR;
+            }
+            labels[n] = "SAVE"; actions[n++] = E_SAVE;
+            const int choice = context_menu(input::last_click_x(), input::last_click_y(), labels, n);
+            if (choice < 0) continue;
+            switch (actions[choice]) {
+            case E_COPY: copy_text(); break;
+            case E_CUT: cut_text(); break;
+            case E_PASTE: paste_text(); break;
+            case E_ALL: sel.select_all(length); cursor = length; break;
+            case E_CLEAR: length = 0; note[0] = '\0'; cursor = 0; sel.clear(); break;
+            default: menu_save = true; break;
+            }
+            if (!menu_save) continue;
+        }
         const bool save_clicked = code == input::SC_MOUSE_CLICK &&
             in_rect(input::last_click_x(), input::last_click_y(),
                     frame.x + frame.width - 110, frame.y + frame.height - 46, 80, 26);
-        if (code == 0x01 || is_close_click(frame, code) || save_clicked) {
+        if (code == 0x01 || is_close_click(frame, code) || save_clicked || menu_save) {
             note[length] = '\0';
-            FS::create_file("/home/DOCS/NOTE.TXT", note);
+            if (length == 0 && is_new) {
+                return "EMPTY NOTE NOT CREATED";       // nothing typed: do not leave an empty file
+            }
+            if (FS::create_file(path, note)) result = "SAVED";
+            else result = "COULD NOT SAVE THE NOTE";
             saved = true;
             continue;
         }
         auto character = input::scancode_to_ascii(code);
         if (!character) continue;
+        if (*character == input::KEY_COPY) { copy_text(); continue; }
+        if (*character == input::KEY_CUT) { cut_text(); continue; }
+        if (*character == input::KEY_PASTE) { paste_text(); continue; }
+        if (*character == input::KEY_SELECT_ALL) { sel.select_all(length); cursor = length; continue; }
+        follow_cursor = true;
         if (*character == '\b') {
-            if (length > 0) note[--length] = '\0';
+            if (!sel.empty()) delete_selection();
+            else if (cursor > 0) {
+                for (std::size_t i = cursor; i <= length; ++i) note[i - 1] = note[i];
+                --cursor;
+                --length;
+            }
         } else if (*character == '\n') {
-            if (length < sizeof(note) - 1) note[length++] = '\n';
-        } else if (*character >= 32 && length < sizeof(note) - 1) {
-            note[length++] = *character;
+            delete_selection();
+            insert_char('\n');
+        } else if (*character >= 32) {
+            delete_selection();
+            insert_char(*character);
+        }
+    }
+}
+
+// Copies the selected notes (all marked ones, or just the highlighted row).
+const char* copy_notes(const NoteList& list, const selection::Marks& marks, std::size_t selected) {
+    const std::size_t total = marks.total(list.count);
+    if (total > clipboard::MAX_ENTRIES) return "!AT MOST 16 NOTES CAN BE COPIED AT ONCE";
+    std::size_t copied = 0;
+    for (std::size_t i = 0; i < list.count; ++i) {
+        const bool wanted = total > 0 ? marks.get(i) : i == selected;
+        if (!wanted) continue;
+        char path[48];
+        notes_path(path, sizeof(path), list.names[i]);
+        if (copied == 0) clipboard::begin_entries();
+        if (clipboard::add_entry(path, false)) ++copied;
+    }
+    if (copied == 0) return "!COULD NOT COPY THAT";
+    return copied == 1 ? "COPIED - CTRL+V OR RIGHT-CLICK TO PASTE"
+                       : count_message(copied, " NOTES COPIED - CTRL+V TO PASTE");
+}
+
+void draw_notes() {
+    notes_migrate_legacy();
+    static NoteList list;
+    std::size_t selected = 0;
+    std::size_t first_visible = 0;
+    const char* status = nullptr;
+    bool confirming_delete = false;
+    selection::Marks marks;            // notes selected by dragging or Ctrl+click
+    bool dragging = false;
+    bool drag_moved = false;
+    bool pending_open = false;
+    std::size_t drag_anchor = 0;
+    std::optional<char> drag_character;
+    while (true) {
+        notes_load_list(list);
+        if (list.count == 0) selected = 0;
+        else if (selected >= list.count) selected = list.count - 1;
+        if (selected < first_visible) first_visible = selected;
+        if (selected >= first_visible + 8) first_visible = selected - 7;
+        const std::size_t marked_total = marks.total(list.count);
+
+        AppFrame frame = draw_frame("NOTES", "PICK A NOTE");
+        surface::fill_pixel_rect(frame.x + 28, frame.y + 112, frame.width - 56,
+                                 frame.height - 156, {250, 249, 239});
+        const std::size_t bar_x = frame.x + frame.width - 28 - 252;
+        const std::size_t bar_y = frame.y + 74;
+        if (confirming_delete) {
+            draw_button(bar_x + 108, bar_y, 64, "YES");
+            draw_button(bar_x + 180, bar_y, 56, "NO");
+        } else {
+            draw_button(bar_x, bar_y, 56, "OPEN");
+            draw_button(bar_x + 64, bar_y, 48, "NEW");
+            draw_button(bar_x + 120, bar_y, 76, "RENAME");
+            draw_button(bar_x + 204, bar_y, 48, "DEL");
+        }
+        surface::draw_text(frame.x + 48, frame.y + 132,
+                           "ENTER OPEN  N NEW  R RENAME  D DELETE  ESC BACK", MUTED, 1);
+        if (marked_total > 1) {
+            char label_text[24];
+            const char* label = count_message(marked_total, " SELECTED", "", label_text, sizeof(label_text));
+            surface::draw_text(frame.x + frame.width - 60 - text_length(label) * 6, frame.y + 132, label, TEAL, 1);
+        }
+        if (list.count == 0) {
+            surface::draw_text(frame.x + 48, frame.y + 160,
+                               "NO NOTES YET - PRESS N TO MAKE ONE", MUTED, 1);
+        }
+        const std::size_t visible = list.count - first_visible < 8 ? list.count - first_visible : 8;
+        draw_list_scrollbar(frame, list.count, first_visible);
+        for (std::size_t row = 0; row < visible; ++row) {
+            const std::size_t index = first_visible + row;
+            const std::size_t row_y = frame.y + 158 + row * 32;
+            fx::add(frame.x + 40, row_y - 4, list_row_width(frame, list.count), 26);
+            const bool highlighted = index == selected || marks.get(index);
+            if (highlighted) {
+                surface::fill_pixel_rect(frame.x + 40, row_y - 4, list_row_width(frame, list.count), 26, {217, 238, 234});
+            }
+            surface::draw_text(frame.x + 54, row_y, list.names[index],
+                               highlighted ? INK : MUTED, 1);
+        }
+        if (confirming_delete && list.count > 0) {
+            char question[96];
+            const char* lead = "DELETE ";
+            std::size_t n = 0;
+            for (; lead[n]; ++n) question[n] = lead[n];
+            if (marked_total > 1) {
+                char counted[24];
+                const char* text = count_message(marked_total, " NOTES", "", counted, sizeof(counted));
+                for (std::size_t i = 0; text[i]; ++i) question[n++] = text[i];
+            } else
+            for (std::size_t i = 0; list.names[selected][i] && n + 1 < sizeof(question) - 22; ++i)
+                question[n++] = list.names[selected][i];
+            const char* tail = "?  Y YES   N NO";
+            for (std::size_t i = 0; tail[i]; ++i) question[n++] = tail[i];
+            question[n] = '\0';
+            surface::draw_text(frame.x + 48, frame.y + frame.height - 52, question, CORAL, 1);
+        } else if (status) {
+            const bool is_error = status[0] == '!';
+            surface::draw_text(frame.x + 48, frame.y + frame.height - 52,
+                               is_error ? status + 1 : status, is_error ? CORAL : TEAL, 1);
+        }
+        present_frame(frame);
+
+        std::uint8_t code = 0;
+        while (true) {
+            if (dragging) {
+                // The button is held after pressing on a note: dragging over rows selects them.
+                (void)input::try_read_scancode();
+                if (!pointer::left_down) {
+                    dragging = false;
+                    if (pending_open && !drag_moved) drag_character = '\n';
+                    pending_open = false;
+                    break;
+                }
+                const std::size_t over = first_visible +
+                    selection::row_at(pointer::cursor_y, static_cast<int>(frame.y + 154), 32, visible);
+                if (over != selected) {
+                    drag_moved = true;
+                    pending_open = false;
+                    selected = over;
+                    marks.set_range(drag_anchor, over);
+                    break;
+                }
+                continue;
+            }
+            code = read_press();
+            break;
+        }
+        if (is_close_click(frame, code)) return;
+        if (code == 0x01) {
+            if (confirming_delete) { confirming_delete = false; status = nullptr; continue; }
+            return;
+        }
+        std::optional<char> character = drag_character;
+        drag_character = std::nullopt;
+        if (code == input::SC_MOUSE_CLICK) {
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            if (confirming_delete) {
+                if (in_rect(cx, cy, bar_x + 108, bar_y, 64, 26)) character = 'y';
+                else if (in_rect(cx, cy, bar_x + 180, bar_y, 56, 26)) character = 'n';
+            } else if (in_rect(cx, cy, bar_x, bar_y, 56, 26)) {
+                character = '\n';
+            } else if (in_rect(cx, cy, bar_x + 64, bar_y, 48, 26)) {
+                character = 'n';
+            } else if (in_rect(cx, cy, bar_x + 120, bar_y, 76, 26)) {
+                character = 'r';
+            } else if (in_rect(cx, cy, bar_x + 204, bar_y, 48, 26)) {
+                character = 'd';
+            } else if (!list_scrollbar_click(frame, cx, cy, list.count, first_visible, selected)) {
+                // A click on a row selects it; clicking the selected row opens it.
+                for (std::size_t row = 0; row < visible; ++row) {
+                    if (in_rect(cx, cy, frame.x + 40, frame.y + 158 + row * 32 - 4, list_row_width(frame, list.count), 26)) {
+                        const std::size_t clicked = first_visible + row;
+                        if (input::ctrl_held()) {
+                            if (marks.total(list.count) == 0) marks.set(selected, true);
+                            marks.toggle(clicked);
+                            selected = clicked;
+                        } else {
+                            pending_open = clicked == selected && marks.total(list.count) <= 1;
+                            marks.set_range(clicked, clicked);
+                            selected = clicked;
+                            drag_anchor = clicked;
+                            drag_moved = false;
+                            dragging = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        } else if (code == input::SC_MOUSE_RIGHT) {
+            // Right-click on a note: Open / Copy / Rename / Delete. On the empty
+            // part of the list: New note / Refresh. Paste shows when a note or
+            // some text has been copied.
+            if (!confirming_delete) {
+                const int cx = input::last_click_x();
+                const int cy = input::last_click_y();
+                int hit = -1;
+                for (std::size_t row = 0; row < visible; ++row) {
+                    if (in_rect(cx, cy, frame.x + 40, frame.y + 158 + row * 32 - 4,
+                                list_row_width(frame, list.count), 26)) { hit = static_cast<int>(row); break; }
+                }
+                const bool in_panel = in_rect(cx, cy, frame.x + 28, frame.y + 112,
+                                              frame.width - 56, frame.height - 156);
+                if (hit >= 0 || in_panel) {
+                    enum { M_OPEN, M_COPY, M_RENAME, M_DELETE, M_NEW, M_REFRESH, M_PASTE };
+                    const char* labels[6];
+                    int actions[6];
+                    std::size_t n = 0;
+                    if (hit >= 0 && (selected = first_visible + static_cast<std::size_t>(hit), !marks.get(selected))) {
+                        marks.set_range(selected, selected);
+                    }
+                    if (hit >= 0 && marks.total(list.count) > 1) {
+                        labels[n] = "COPY";   actions[n++] = M_COPY;
+                        labels[n] = "DELETE"; actions[n++] = M_DELETE;
+                    } else if (hit >= 0) {
+                        labels[n] = "OPEN";   actions[n++] = M_OPEN;
+                        labels[n] = "COPY";   actions[n++] = M_COPY;
+                        labels[n] = "RENAME"; actions[n++] = M_RENAME;
+                        labels[n] = "DELETE"; actions[n++] = M_DELETE;
+                    } else {
+                        labels[n] = "NEW NOTE"; actions[n++] = M_NEW;
+                        labels[n] = "REFRESH";  actions[n++] = M_REFRESH;
+                    }
+                    if (notes_can_paste()) { labels[n] = "PASTE"; actions[n++] = M_PASTE; }
+                    const int choice = context_menu(cx, cy, labels, n);
+                    if (choice >= 0) {
+                        switch (actions[choice]) {
+                        case M_OPEN: character = '\n'; break;
+                        case M_RENAME: character = 'r'; break;
+                        case M_DELETE: character = 'd'; break;
+                        case M_NEW: character = 'n'; break;
+                        case M_REFRESH: status = "REFRESHED"; break;
+                        case M_COPY:
+                            status = copy_notes(list, marks, selected);
+                            break;
+                        default:
+                            if (list.count >= NOTES_MAX) status = "!TOO MANY NOTES (32 AT MOST)";
+                            else status = paste_into(NOTES_DIR);
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if (code == input::SC_WHEEL_UP || code == input::SC_WHEEL_DOWN) {
+            if (!confirming_delete) list_wheel(code, list.count, first_visible, selected);
+        } else if (auto arrow = input::decode_arrow_key(code)) {
+            // Up/Down move the selection like W/S, Right opens like Enter.
+            if (*arrow == input::ArrowKey::Up) character = 'w';
+            else if (*arrow == input::ArrowKey::Down) character = 's';
+            else if (*arrow == input::ArrowKey::Right) character = '\n';
+        } else {
+            character = input::scancode_to_ascii(code);
+        }
+        if (!character) continue;
+        const char key = *character;
+        if (key == input::KEY_SELECT_ALL) {
+            if (!confirming_delete) marks.select_all(list.count);
+            continue;
+        }
+        if (key == input::KEY_COPY || key == input::KEY_PASTE) {
+            // Ctrl+C copies the selected note; Ctrl+V pastes a note or some text.
+            if (confirming_delete) continue;
+            if (key == input::KEY_COPY) {
+                if (list.count == 0) { status = "!NO NOTE SELECTED"; continue; }
+                status = copy_notes(list, marks, selected);
+            } else if (list.count >= NOTES_MAX) {
+                status = "!TOO MANY NOTES (32 AT MOST)";
+            } else if (!clipboard::has_contents()) {
+                status = "!NOTHING TO PASTE";
+            } else if (!notes_can_paste()) {
+                status = "!ONLY NOTES (.TXT) AND TEXT CAN GO HERE";
+            } else {
+                status = paste_into(NOTES_DIR);
+            }
+            continue;
+        }
+        if (confirming_delete) {
+            if ((key == 'y' || key == 'Y') && list.count > 0 && marked_total > 1) {
+                std::size_t deleted = 0;
+                for (std::size_t i = list.count; i-- > 0;) {
+                    if (!marks.get(i)) continue;
+                    char path[48];
+                    notes_path(path, sizeof(path), list.names[i]);
+                    if (FS::remove_file(path)) ++deleted;
+                }
+                marks.clear();
+                selected = 0;
+                status = deleted > 0 ? count_message(deleted, " NOTES DELETED") : "!COULD NOT DELETE THE NOTES";
+            } else if ((key == 'y' || key == 'Y') && list.count > 0) {
+                char path[48];
+                notes_path(path, sizeof(path), list.names[selected]);
+                status = FS::remove_file(path) ? "NOTE DELETED" : "COULD NOT DELETE THE NOTE";
+                if (selected > 0) --selected;
+                marks.clear();
+            } else {
+                status = nullptr;
+            }
+            confirming_delete = false;
+            continue;
+        }
+        status = nullptr;
+        if (key == 'j' || key == 's' || key == 'k' || key == 'w') marks.clear();
+        if ((key == 'j' || key == 's') && selected + 1 < list.count) {
+            ++selected;
+        } else if ((key == 'k' || key == 'w') && selected > 0) {
+            --selected;
+        } else if (key == '\n' && list.count > 0) {
+            status = notes_edit(list.names[selected], false);
+            if (status[0] == '\0') status = nullptr;
+        } else if (key == 'n' || key == 'N') {
+            if (list.count >= NOTES_MAX) { status = "TOO MANY NOTES (32 AT MOST)"; continue; }
+            char name[notes_files::NAME_CAPACITY];
+            clear_text(name, sizeof(name));
+            if (notes_prompt_name("NEW NOTE", name, sizeof(name), list, nullptr)) {
+                char file_name[notes_files::NAME_CAPACITY];
+                notes_files::make_file_name(name, file_name, sizeof(file_name));
+                status = notes_edit(file_name, true);
+                notes_load_list(list);
+                const int at = notes_files::find_name(list.names, list.count, file_name);
+                if (at >= 0) selected = static_cast<std::size_t>(at);
+            }
+        } else if ((key == 'r' || key == 'R') && list.count > 0) {
+            char old_name[notes_files::NAME_CAPACITY];
+            for (std::size_t k = 0; k < sizeof(old_name); ++k) old_name[k] = list.names[selected][k];
+            char name[notes_files::NAME_CAPACITY];
+            notes_files::base_name(old_name, name, sizeof(name));
+            if (!notes_files::valid_base_name(name)) clear_text(name, sizeof(name));
+            if (notes_prompt_name("RENAME NOTE", name, sizeof(name), list, old_name)) {
+                char new_name[notes_files::NAME_CAPACITY];
+                notes_files::make_file_name(name, new_name, sizeof(new_name));
+                if (notes_files::equal_ignore_case(new_name, old_name)) {
+                    status = "NAME UNCHANGED";                       // same name (or only the case differs)
+                } else {
+                    char old_path[48];
+                    char new_path[48];
+                    notes_path(old_path, sizeof(old_path), old_name);
+                    notes_path(new_path, sizeof(new_path), new_name);
+                    // Write the copy first and delete the original only once the copy exists,
+                    // so a failure can never lose the note.
+                    char content[NOTE_SIZE];
+                    clear_text(content, sizeof(content));
+                    const char* source = FS::read_file(old_path);
+                    if (source) {                    // copy first: the file system may reuse its buffer
+                        for (std::size_t k = 0; source[k] && k + 1 < sizeof(content); ++k) content[k] = source[k];
+                    }
+                    if (source != nullptr && FS::create_file(new_path, content)) {
+                        FS::remove_file(old_path);
+                        status = "NOTE RENAMED";
+                        notes_load_list(list);
+                        const int at = notes_files::find_name(list.names, list.count, new_name);
+                        if (at >= 0) selected = static_cast<std::size_t>(at);
+                    } else {
+                        status = "COULD NOT RENAME THE NOTE";
+                    }
+                }
+            }
+        } else if ((key == 'd' || key == 'D') && list.count > 0) {
+            confirming_delete = true;
         }
     }
 }
@@ -666,13 +1684,349 @@ void draw_snake() {
     }
 }
 
+// -- file operations for the Files app: new, copy, paste, rename -------------
+constexpr std::size_t COPY_BUFFER = 4096;      // largest file that can be copied
+std::uint8_t copy_buffer[COPY_BUFFER];
+
+// True if `dir` holds an entry called `name` (a file or a folder).
+bool entry_exists(const char* dir, const char* name) {
+    const std::size_t count = FS::directory_entry_count(dir);
+    for (std::size_t i = 0; i < count; ++i) {
+        FS::DirectoryEntry entry{};
+        if (!FS::directory_entry(dir, i, entry)) continue;
+        std::size_t k = 0;
+        while (entry.name[k] != '\0' && entry.name[k] == name[k]) ++k;
+        if (entry.name[k] == '\0' && name[k] == '\0') return true;
+    }
+    return false;
+}
+
+// Copies one file's contents. With a disk the bytes are copied exactly; without
+// one the files are text kept in memory.
+bool copy_file_contents(const char* source, const char* target) {
+    if (FS::is_mounted()) {
+        std::size_t size = 0;
+        if (!FS::read_file(source, copy_buffer, COPY_BUFFER, size)) return false;
+        return FS::write_file(target, copy_buffer, size);
+    }
+    // The in-memory read returns nothing for an empty file; that is not an error.
+    const char* content = FS::read_file(source);
+    return FS::create_file(target, content != nullptr ? content : "");
+}
+
+// True if the file or folder at `path` exists.
+bool path_exists(const char* path) {
+    char parent[48];
+    std::size_t n = 0;
+    for (; path[n] != '\0' && n + 1 < sizeof(parent); ++n) parent[n] = path[n];
+    parent[n] = '\0';
+    move_to_parent(parent);
+    return entry_exists(parent, clipboard::base_name(path));
+}
+
+// Copies a file or a whole folder (with everything inside it).
+bool copy_tree(const char* source, const char* target, int depth) {
+    if (!FS::is_directory(source)) return copy_file_contents(source, target);
+    if (depth > 5 || !FS::create_directory(target)) return false;
+    bool all_ok = true;
+    const std::size_t count = FS::directory_entry_count(source);
+    for (std::size_t i = 0; i < count; ++i) {
+        FS::DirectoryEntry entry{};
+        char from[48];
+        char to[48];
+        if (!FS::directory_entry(source, i, entry) ||
+            !append_path(from, sizeof(from), source, entry.name) ||
+            !append_path(to, sizeof(to), target, entry.name) ||
+            !copy_tree(from, to, depth + 1)) all_ok = false;
+    }
+    return all_ok;
+}
+
+// Deletes a file, or a folder with everything inside it.
+bool remove_tree(const char* path, int depth) {
+    if (!FS::is_directory(path)) return FS::remove_file(path);
+    if (depth > 5) return false;
+    for (std::size_t guard = 0; guard < 256; ++guard) {
+        if (FS::directory_entry_count(path) == 0) break;
+        FS::DirectoryEntry entry{};
+        char child[48];
+        if (!FS::directory_entry(path, 0, entry) ||
+            !append_path(child, sizeof(child), path, entry.name) ||
+            !remove_tree(child, depth + 1)) return false;
+    }
+    return FS::remove_directory(path);
+}
+
+// "3" + " ITEMS PASTED" -> "3 ITEMS PASTED"; the text lives until the next call.
+const char* count_message(std::size_t n, const char* what, const char* tail,
+                          char* buffer, std::size_t capacity) {
+    static char shared[64];                 // used unless the caller brings its own buffer
+    if (buffer == nullptr) { buffer = shared; capacity = sizeof(shared); }
+    char digits[8];
+    std::size_t d = 0;
+    do { digits[d++] = static_cast<char>('0' + n % 10); n /= 10; } while (n > 0 && d < sizeof(digits));
+    std::size_t o = 0;
+    while (d > 0) buffer[o++] = digits[--d];
+    for (std::size_t i = 0; what[i] != '\0' && o + 1 < capacity; ++i) buffer[o++] = what[i];
+    for (std::size_t i = 0; tail[i] != '\0' && o + 1 < capacity; ++i) buffer[o++] = tail[i];
+    buffer[o] = '\0';
+    return buffer;
+}
+
+// Pastes one copied file or folder (`src`) into `dir`.
+const char* paste_entry(const char* dir, const char* src, bool src_is_dir) {
+    using namespace clipboard;
+    char target[48];
+    char name[48];
+    const char* source_name = base_name(src);
+    if (src_is_dir && is_inside(dir, src)) return "!CANNOT PASTE A FOLDER INTO ITSELF";
+    unsigned n = 0;
+    do {
+        ++n;
+        if (n == 1) {
+            std::size_t i = 0;
+            for (; source_name[i] != '\0' && i + 1 < sizeof(name); ++i) name[i] = source_name[i];
+            name[i] = '\0';
+        } else if (!copy_name(source_name, n - 1, name, sizeof(name))) {
+            return "!NAME TOO LONG";
+        }
+    } while (entry_exists(dir, name) && n < 99);
+    if (entry_exists(dir, name)) return "!TOO MANY COPIES";
+    if (!append_path(target, sizeof(target), dir, name)) return "!PATH TOO LONG";
+    if (!path_exists(src)) return "!THE COPIED ITEM IS GONE";
+    if (!FS::is_directory(src) && FS::is_mounted()) {
+        std::size_t size = 0;
+        if (FS::file_size(src, size) && size > COPY_BUFFER)
+            return "!FILE TOO BIG TO COPY (4096 BYTES AT MOST)";
+    }
+    if (!copy_tree(src, target, 0)) {
+        remove_tree(target, 0);                       // do not leave half a copy
+        return "!COULD NOT COPY (TOO BIG OR NO SPACE)";
+    }
+    return n == 1 ? "PASTED" : "PASTED AS A COPY";
+}
+
+// Pastes what is on the clipboard into `dir`; returns a status message (a
+// leading '!' marks an error).
+const char* paste_into(const char* dir) {
+    using namespace clipboard;
+    if (!has_contents()) return "!NOTHING TO PASTE";
+    if (is_system_path(dir)) return "!SYSTEM FOLDER PROTECTED";
+    char target[48];
+    char name[48];
+    if (current.kind == Kind::Text) {
+        // Text becomes a new document.
+        const char base[] = "PASTED.TXT";
+        for (unsigned n = 1; n < 100; ++n) {
+            if (n == 1) {
+                for (std::size_t i = 0; i <= sizeof(base) - 1; ++i) name[i] = base[i];
+            } else if (!copy_name(base, n - 1, name, sizeof(name))) {
+                return "!NAME TOO LONG";
+            }
+            if (!entry_exists(dir, name)) break;
+        }
+        if (!append_path(target, sizeof(target), dir, name)) return "!PATH TOO LONG";
+        return FS::create_file(target, current.text) ? "PASTED AS A NEW DOCUMENT" : "!COULD NOT PASTE";
+    }
+    if (current.entry_count <= 1) return paste_entry(dir, current.path, current.is_directory);
+    // Several items: paste each, and report how many went in.
+    std::size_t done = 0;
+    const char* first_error = nullptr;
+    for (std::size_t i = 0; i < current.entry_count; ++i) {
+        const char* message = paste_entry(dir, current.paths[i], current.directories[i]);
+        if (message[0] == '!') { if (first_error == nullptr) first_error = message; }
+        else ++done;
+    }
+    if (done == 0) return first_error != nullptr ? first_error : "!COULD NOT PASTE";
+    return count_message(done, done == 1 ? " ITEM PASTED" : " ITEMS PASTED",
+                         first_error != nullptr ? " (SOME FAILED)" : "");
+}
+
+// Asks for a name for a new or renamed file or folder. `suffix` (e.g. ".TXT")
+// is added after what is typed. `keep` is a name that may be reused (rename).
+bool files_prompt_name(const char* title, const char* suffix, char* name,
+                       std::size_t capacity, const char* dir, const char* keep) {
+    const char* error = nullptr;
+    const std::size_t suffix_length = text_length(suffix);
+    while (true) {
+        AppFrame frame = draw_frame("FILES", title);
+        surface::fill_pixel_rect(frame.x + 28, frame.y + 112, frame.width - 56,
+                                 frame.height - 164, {250, 249, 239});
+        surface::draw_text(frame.x + 46, frame.y + 132, "NAME", MUTED, 1);
+        const std::size_t length = text_length(name);
+        surface::fill_pixel_rect(frame.x + 46, frame.y + 152, 330, 30, {218, 231, 233});
+        surface::draw_text(frame.x + 56, frame.y + 160, name, INK, 2);
+        surface::fill_pixel_rect(frame.x + 56 + length * 12, frame.y + 160, 2, 16, TEAL);
+        if (suffix_length) surface::draw_text(frame.x + 56 + length * 12 + 10, frame.y + 160, suffix, MUTED, 2);
+        surface::draw_text(frame.x + 46, frame.y + 206,
+                           "LETTERS, NUMBERS, - _ AND . ARE ALLOWED", MUTED, 1);
+        surface::draw_text(frame.x + 46, frame.y + 226, "ENTER OK   ESC CANCEL", MUTED, 1);
+        draw_button(frame.x + 46, frame.y + 256, 64, "OK");
+        draw_button(frame.x + 122, frame.y + 256, 88, "CANCEL");
+        if (error) surface::draw_text(frame.x + 46, frame.y + frame.height - 55, error, CORAL, 1);
+        present_frame(frame);
+
+        const std::uint8_t code = read_press();
+        if (code == 0x01 || is_close_click(frame, code)) return false;
+        std::optional<char> character;
+        if (code == input::SC_MOUSE_CLICK) {
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            if (in_rect(cx, cy, frame.x + 46, frame.y + 256, 64, 26)) character = '\n';
+            else if (in_rect(cx, cy, frame.x + 122, frame.y + 256, 88, 26)) return false;
+        } else {
+            character = input::scancode_to_ascii(code);
+        }
+        if (!character) continue;
+        error = nullptr;
+        if (*character == input::KEY_COPY || *character == input::KEY_CUT) {
+            clipboard::set_text(name, length);
+            if (*character == input::KEY_CUT) clear_text(name, capacity);
+            continue;
+        }
+        if (*character == input::KEY_PASTE) {
+            const char* source = clipboard::current.kind == clipboard::Kind::Entry
+                ? clipboard::base_name(clipboard::current.path) : clipboard_as_text(false);
+            std::size_t at = length;
+            for (std::size_t i = 0; source[i] != '\0' && at + suffix_length + 1 < capacity && at + suffix_length < 24; ++i)
+                if (clipboard::valid_name_char(source[i])) name[at++] = source[i];
+            name[at] = '\0';
+            continue;
+        }
+        if (*character == '\n') {
+            char full[48];
+            std::size_t n = 0;
+            for (; name[n] != '\0'; ++n) full[n] = name[n];
+            for (std::size_t i = 0; i <= suffix_length; ++i) full[n + i] = suffix[i];
+            if (length == 0) { error = "TYPE A NAME FIRST"; continue; }
+            if (!clipboard::valid_entry_name(full)) { error = "THAT NAME CANNOT BE USED"; continue; }
+            const bool same = keep && text_length(keep) == text_length(full) && [&] {
+                for (std::size_t i = 0; keep[i] != '\0'; ++i) if (keep[i] != full[i]) return false;
+                return true; }();
+            if (!same && entry_exists(dir, full)) { error = "SOMETHING WITH THAT NAME EXISTS"; continue; }
+            return true;
+        } else if (*character == '\b') {
+            if (length > 0) name[length - 1] = '\0';
+        } else if (clipboard::valid_name_char(*character) &&
+                   length + suffix_length + 1 < capacity && length + suffix_length < 24) {
+            name[length] = *character;
+            name[length + 1] = '\0';
+        }
+    }
+}
+
+enum FileAction { FA_OPEN, FA_COPY, FA_RENAME, FA_DELETE, FA_PASTE,
+                  FA_NEW_FILE, FA_NEW_FOLDER, FA_NEW_DOCUMENT, FA_REFRESH };
+
+// Deletes a file or an empty folder; returns the status message.
+const char* delete_entry(const FS::DirectoryEntry& entry, const char* entry_path) {
+    const bool removed = entry.is_directory ? FS::remove_directory(entry_path)
+                                            : FS::remove_file(entry_path);
+    if (removed) return "ENTRY DELETED";
+    return is_system_path(entry_path) ? "SYSTEM FOLDER PROTECTED" : "FOLDER MUST BE EMPTY";
+}
+
+// Runs a context-menu action on the folder `dir` (and on `entry`, the item that
+// was right-clicked, if any). Shared by Files and the desktop. Returns the status
+// message; a leading '!' marks an error. FA_OPEN does nothing here.
+const char* run_file_action(FileAction action, const char* dir,
+                            const FS::DirectoryEntry* entry, const char* entry_path) {
+    if (action == FA_OPEN) return nullptr;
+    if (action == FA_REFRESH) return "REFRESHED";
+    if (action == FA_PASTE) return paste_into(dir);
+    if (action == FA_COPY) {
+        return entry && clipboard::set_entry(entry_path, entry->is_directory)
+            ? "COPIED - CTRL+V OR RIGHT-CLICK TO PASTE" : "!COULD NOT COPY THAT";
+    }
+    if (action == FA_DELETE) return entry ? delete_entry(*entry, entry_path) : "!NOTHING SELECTED";
+    if (is_system_path(dir) || (action == FA_RENAME && entry && is_system_path(entry_path)))
+        return "!SYSTEM FOLDER PROTECTED";
+    if (action == FA_RENAME) {
+        if (!entry) return "!NOTHING SELECTED";
+        char name[48] = {};
+        for (std::size_t i = 0; entry->name[i] != '\0' && i < 24; ++i) name[i] = entry->name[i];
+        if (!files_prompt_name("RENAME", "", name, sizeof(name), dir, entry->name)) return nullptr;
+        char new_path[48];
+        if (!append_path(new_path, sizeof(new_path), dir, name)) return "!PATH TOO LONG";
+        if (text_length(new_path) == text_length(entry_path) && clipboard::is_inside(new_path, entry_path))
+            return "NAME NOT CHANGED";
+        if (!copy_tree(entry_path, new_path, 0)) {
+            remove_tree(new_path, 0);
+            return "!COULD NOT RENAME (TOO BIG OR NO SPACE)";
+        }
+        return remove_tree(entry_path, 0) ? "RENAMED" : "!RENAMED, BUT THE OLD ONE COULD NOT BE REMOVED";
+    }
+    // New file / folder / document.
+    char name[48] = {};
+    const char* suffix = action == FA_NEW_DOCUMENT ? ".TXT" : "";
+    const char* title = action == FA_NEW_FILE ? "NEW FILE"
+                      : action == FA_NEW_FOLDER ? "NEW FOLDER" : "NEW DOCUMENT";
+    if (!files_prompt_name(title, suffix, name, sizeof(name), dir, nullptr)) return nullptr;
+    char full[48];
+    std::size_t n = 0;
+    for (; name[n] != '\0'; ++n) full[n] = name[n];
+    for (std::size_t i = 0; i <= text_length(suffix); ++i) full[n + i] = suffix[i];
+    char new_path[48];
+    const bool ok = append_path(new_path, sizeof(new_path), dir, full) &&
+        (action == FA_NEW_FOLDER ? FS::create_directory(new_path) : FS::create_file(new_path, ""));
+    if (!ok) return "!COULD NOT CREATE IT";
+    return action == FA_NEW_FOLDER ? "FOLDER CREATED"
+         : action == FA_NEW_DOCUMENT ? "DOCUMENT CREATED" : "FILE CREATED";
+}
+
+// Copies the marked entries of folder `dir` (entry i = row i) to the clipboard.
+const char* copy_marked(const char* dir, const selection::Marks& marks, std::size_t count) {
+    const std::size_t total = marks.total(count);
+    if (total == 0) return "!NOTHING SELECTED";
+    if (total > clipboard::MAX_ENTRIES) return "!AT MOST 16 ITEMS CAN BE COPIED AT ONCE";
+    bool started = false;
+    std::size_t copied = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!marks.get(i)) continue;
+        FS::DirectoryEntry entry{};
+        char path[48];
+        if (!FS::directory_entry(dir, i, entry) || !append_path(path, sizeof(path), dir, entry.name)) continue;
+        if (!started) { clipboard::begin_entries(); started = true; }
+        if (clipboard::add_entry(path, entry.is_directory)) ++copied;
+    }
+    if (copied == 0) return "!COULD NOT COPY THAT";
+    return copied == 1 ? "COPIED - CTRL+V OR RIGHT-CLICK TO PASTE"
+                       : count_message(copied, " ITEMS COPIED - CTRL+V TO PASTE");
+}
+
+// Deletes the marked entries of folder `dir`. Folders must be empty.
+const char* delete_marked(const char* dir, const selection::Marks& marks, std::size_t count) {
+    std::size_t deleted = 0, kept = 0;
+    for (std::size_t i = count; i-- > 0;) {        // last first, so the rows above keep their numbers
+        if (!marks.get(i)) continue;
+        FS::DirectoryEntry entry{};
+        char path[48];
+        if (!FS::directory_entry(dir, i, entry) || !append_path(path, sizeof(path), dir, entry.name)) continue;
+        if (delete_entry(entry, path)[0] == 'E') ++deleted;   // "ENTRY DELETED"
+        else ++kept;
+    }
+    if (deleted == 0) return "!NOTHING DELETED (SYSTEM ITEMS OR FOLDERS THAT ARE NOT EMPTY)";
+    return count_message(deleted, deleted == 1 ? " ITEM DELETED" : " ITEMS DELETED",
+                         kept ? " - SOME KEPT (NOT EMPTY OR SYSTEM)" : "");
+}
+
+char g_files_start[48] = "/";   // folder Files opens in (the desktop sets it)
+
 void draw_file_manager() {
     std::size_t selected = 0;
     std::size_t first_visible = 0;
     bool previewing = false;
     bool preview_readable = false;
     const char* status_message = nullptr;
+    selection::Marks marks;            // rows selected by dragging or Ctrl+click
+    char marks_dir[48] = {};           // the folder the marks belong to
+    bool dragging = false;             // the left button is held after pressing on a row
+    bool drag_moved = false;
+    bool pending_open = false;         // pressed the selected row: opens on release unless dragged
+    std::size_t drag_anchor = 0;
     char current_directory[48] = "/";
+    for (std::size_t i = 0; i < sizeof(current_directory); ++i) current_directory[i] = g_files_start[i];
+    for (std::size_t i = 0; i < sizeof(g_files_start); ++i) g_files_start[i] = i == 0 ? '/' : '\0';
     char preview_name[48];
     char preview_path[48];
     char preview_content[256];
@@ -687,6 +2041,18 @@ void draw_file_manager() {
         else if (selected >= count) selected = count - 1;
         if (selected < first_visible) first_visible = selected;
         if (selected >= first_visible + 8) first_visible = selected - 7;
+        {   // a different folder: forget the selection
+            bool same = true;
+            for (std::size_t i = 0; i < sizeof(marks_dir); ++i) {
+                if (marks_dir[i] != current_directory[i]) same = false;
+                if (current_directory[i] == '\0') break;
+            }
+            if (!same) {
+                marks.clear();
+                for (std::size_t i = 0; i < sizeof(marks_dir); ++i) marks_dir[i] = current_directory[i];
+            }
+        }
+        const std::size_t marked_total = marks.total(count);
 
         AppFrame frame = draw_frame("FILES", previewing
             ? "BACK OR ESC RETURNS TO THE LIST" : current_directory);
@@ -705,10 +2071,19 @@ void draw_file_manager() {
         }
         if (!previewing) {
             surface::draw_text(frame.x + 48, frame.y + 132,
-                               "CLICK A ROW, THEN OPEN  (KEYS: ENTER D ESC)", MUTED, 1);
+                               "DRAG OR CTRL+CLICK TO SELECT MANY   CTRL+A ALL", MUTED, 1);
+            if (marked_total > 1) {
+                char label_text[24];
+                const char* label = count_message(marked_total, " SELECTED", "", label_text, sizeof(label_text));
+                surface::draw_text(frame.x + frame.width - 48 - text_length(label) * 6, frame.y + 132,
+                                   label, TEAL, 1);
+            }
             if (status_message != nullptr) {
+                // A leading '!' marks an error: shown in red, without the '!'.
+                const bool error = status_message[0] == '!' || status_message[0] == 'S';
                 surface::draw_text(frame.x + 48, frame.y + frame.height - 52,
-                                   status_message, status_message[0] == 'S' ? CORAL : TEAL, 1);
+                                   status_message[0] == '!' ? status_message + 1 : status_message,
+                                   error ? CORAL : TEAL, 1);
             }
         }
 
@@ -740,6 +2115,7 @@ void draw_file_manager() {
             surface::draw_text(frame.x + 48, frame.y + 144,
                                "EMPTY FOLDER", MUTED, 1);
         } else {
+            draw_list_scrollbar(frame, count, first_visible);
             const std::size_t visible_count = count - first_visible < 8
                 ? count - first_visible : 8;
             for (std::size_t row = 0; row < visible_count; ++row) {
@@ -747,21 +2123,131 @@ void draw_file_manager() {
                 FS::DirectoryEntry entry{};
                 if (!FS::directory_entry(current_directory, entry_index, entry)) continue;
                 const std::size_t row_y = frame.y + 158 + row * 32;
-                fx::add(frame.x + 40, row_y - 4, frame.width - 80, 26);
-                if (entry_index == selected) {
+                fx::add(frame.x + 40, row_y - 4, frame.width - (count > 8 ? 108 : 80), 26);
+                const bool highlighted = entry_index == selected || marks.get(entry_index);
+                if (highlighted) {
                     surface::fill_pixel_rect(frame.x + 40, row_y - 4,
-                                             frame.width - 80, 26, {217, 238, 234});
+                                             frame.width - (count > 8 ? 108 : 80), 26, {217, 238, 234});
                 }
                 surface::draw_text(frame.x + 54, row_y, entry.name,
-                                   entry_index == selected ? INK : MUTED, 1);
-                surface::draw_text(frame.x + frame.width - 136, row_y,
+                                   highlighted ? INK : MUTED, 1);
+                surface::draw_text(frame.x + frame.width - (count > 8 ? 164 : 136), row_y,
                                    entry.is_directory ? "FOLDER" : "FILE",
                                    entry.is_directory ? TEAL : MUTED, 1);
             }
         }
 
-        surface::present();
-        const std::uint8_t scancode = input::read_scancode();
+        present_frame(frame);
+        // Wait for something that changes the screen. Key releases, the 0xE0
+        // prefix of the arrow keys and keys the app does not use change nothing,
+        // so they must not redraw: redrawing the whole window for each of them
+        // is what made the list flicker.
+        std::uint8_t scancode = 0;
+        std::optional<char> character;
+        while (true) {
+            if (dragging) {
+                // The button is held after pressing on a row: dragging over rows selects them.
+                (void)input::try_read_scancode();          // keeps the pointer moving
+                if (!pointer::left_down) {
+                    dragging = false;
+                    if (pending_open && !drag_moved) character = '\n';
+                    pending_open = false;
+                    scancode = 0;
+                    break;
+                }
+                const std::size_t rows_shown = count - first_visible < 8 ? count - first_visible : 8;
+                const std::size_t over = first_visible +
+                    selection::row_at(pointer::cursor_y, static_cast<int>(frame.y + 154), 32, rows_shown);
+                if (over != selected) {
+                    drag_moved = true;
+                    pending_open = false;
+                    selected = over;
+                    marks.set_range(drag_anchor, over);
+                    scancode = 0;
+                    break;
+                }
+                continue;
+            }
+            scancode = input::read_scancode();
+            if (scancode == input::SC_MOUSE_CLICK || scancode == input::SC_MOUSE_RIGHT ||
+                scancode == 0x01 ||
+                scancode == input::SC_WHEEL_UP || scancode == input::SC_WHEEL_DOWN) break;
+            if (auto arrow = input::decode_arrow_key(scancode)) {
+                // Up/Down move the selection like W/S. Left goes up a folder
+                // (Backspace) and Right opens (Enter). Right is not mapped to
+                // 'D', which deletes.
+                switch (*arrow) {
+                case input::ArrowKey::Up: character = 'w'; break;
+                case input::ArrowKey::Down: character = 's'; break;
+                case input::ArrowKey::Left: character = '\b'; break;
+                case input::ArrowKey::Right: character = '\n'; break;
+                }
+                break;
+            }
+            character = input::scancode_to_ascii(scancode);
+            if (character) break;
+        }
+        if (scancode == input::SC_WHEEL_UP || scancode == input::SC_WHEEL_DOWN) {
+            // Mouse wheel: three rows per notch; the selection follows the window.
+            if (!previewing) list_wheel(scancode, count, first_visible, selected);
+            continue;
+        }
+        if (scancode == input::SC_MOUSE_RIGHT && !previewing) {
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            const char* labels[7];
+            FileAction actions[7];
+            std::size_t menu_count = 0;
+            const std::size_t shown = count - first_visible < 8 ? count - first_visible : 8;
+            bool on_row = false;
+            for (std::size_t row = 0; row < shown; ++row) {
+                const std::size_t row_y = frame.y + 158 + row * 32;
+                if (!in_rect(cx, cy, frame.x + 40, row_y - 4, frame.width - (count > 8 ? 108 : 80), 28)) continue;
+                selected = first_visible + row;
+                if (!marks.get(selected)) marks.set_range(selected, selected);   // keep a selection that includes it
+                on_row = true;
+                break;
+            }
+            auto add_item = [&](const char* label, FileAction action) {
+                labels[menu_count] = label;
+                actions[menu_count++] = action;
+            };
+            if (on_row && marks.total(count) > 1) {
+                add_item("COPY", FA_COPY);
+                add_item("DELETE", FA_DELETE);
+                if (clipboard::has_contents()) add_item("PASTE", FA_PASTE);
+            } else if (on_row) {
+                add_item("OPEN", FA_OPEN);
+                add_item("COPY", FA_COPY);
+                add_item("RENAME", FA_RENAME);
+                add_item("DELETE", FA_DELETE);
+                if (clipboard::has_contents()) add_item("PASTE", FA_PASTE);
+            } else if (in_rect(cx, cy, frame.x + 28, frame.y + 112, frame.width - 56, frame.height - 164)) {
+                add_item("NEW FILE", FA_NEW_FILE);
+                add_item("NEW FOLDER", FA_NEW_FOLDER);
+                add_item("NEW DOCUMENT", FA_NEW_DOCUMENT);
+                add_item("REFRESH", FA_REFRESH);
+                if (clipboard::has_contents()) add_item("PASTE", FA_PASTE);
+            }
+            if (menu_count == 0) continue;
+            const int choice = context_menu(cx, cy, labels, menu_count);
+            if (choice < 0) continue;
+            const FileAction action = actions[choice];
+            FS::DirectoryEntry entry{};
+            char entry_path[48] = {};
+            const bool have_entry = on_row && count > 0 &&
+                FS::directory_entry(current_directory, selected, entry) &&
+                append_path(entry_path, sizeof(entry_path), current_directory, entry.name);
+            if (action == FA_OPEN) character = '\n';
+            else if (action == FA_DELETE) character = 'd';
+            else if (action == FA_COPY && marks.total(count) > 1)
+                status_message = copy_marked(current_directory, marks, count);
+            else status_message = run_file_action(action, current_directory,
+                                                  have_entry ? &entry : nullptr, entry_path);
+            if (!character) continue;
+        } else if (scancode == input::SC_MOUSE_RIGHT) {
+            continue;
+        }
         if (is_close_click(frame, scancode)) return;
         if (scancode == 0x01) {
             if (previewing) previewing = false;
@@ -771,7 +2257,6 @@ void draw_file_manager() {
             first_visible = 0;
             continue;
         }
-        std::optional<char> character;
         if (scancode == input::SC_MOUSE_CLICK) {
             const int cx = input::last_click_x();
             const int cy = input::last_click_y();
@@ -783,22 +2268,55 @@ void draw_file_manager() {
                 character = '\n';
             } else if (in_rect(cx, cy, bar_x + 144, bar_y, 56, 26)) {
                 character = 'd';
+            } else if (list_scrollbar_click(frame, cx, cy, count, first_visible, selected)) {
+                // scrolled
             } else {
                 // A click on a row selects it; clicking the selected row opens it.
                 const std::size_t shown = count - first_visible < 8 ? count - first_visible : 8;
                 for (std::size_t row = 0; row < shown; ++row) {
                     const std::size_t row_y = frame.y + 158 + row * 32;
-                    if (in_rect(cx, cy, frame.x + 40, row_y - 4, frame.width - 80, 28)) {
-                        if (first_visible + row == selected) character = '\n';
-                        else selected = first_visible + row;
+                    if (in_rect(cx, cy, frame.x + 40, row_y - 4, frame.width - (count > 8 ? 108 : 80), 28)) {
+                        const std::size_t clicked = first_visible + row;
+                        if (input::ctrl_held()) {
+                            // Ctrl+click adds or removes one row.
+                            if (marks.total(count) == 0) marks.set(selected, true);
+                            marks.toggle(clicked);
+                            selected = clicked;
+                        } else {
+                            // A press selects the row and starts a drag. Pressing the
+                            // selected row opens it when the button comes up.
+                            pending_open = clicked == selected && marks.total(count) <= 1;
+                            marks.set_range(clicked, clicked);
+                            selected = clicked;
+                            drag_anchor = clicked;
+                            drag_moved = false;
+                            dragging = true;
+                        }
                         break;
                     }
                 }
             }
-        } else {
-            character = input::scancode_to_ascii(scancode);
         }
         if (!character) continue;
+        if (*character == input::KEY_SELECT_ALL) {
+            if (!previewing) marks.select_all(count);
+            continue;
+        }
+        if (*character == input::KEY_COPY && !previewing && marks.total(count) > 1) {
+            status_message = copy_marked(current_directory, marks, count);
+            continue;
+        }
+        if (*character == input::KEY_COPY || *character == input::KEY_PASTE) {
+            // Ctrl+C copies the selected file or folder; Ctrl+V pastes into this folder.
+            FS::DirectoryEntry entry{};
+            char entry_path[48] = {};
+            const bool have_entry = !previewing && count > 0 &&
+                FS::directory_entry(current_directory, selected, entry) &&
+                append_path(entry_path, sizeof(entry_path), current_directory, entry.name);
+            status_message = run_file_action(*character == input::KEY_COPY ? FA_COPY : FA_PASTE,
+                                             current_directory, have_entry ? &entry : nullptr, entry_path);
+            continue;
+        }
         if (previewing) {
             if (*character == '\n' || *character == '\b') previewing = false;
             continue;
@@ -809,6 +2327,11 @@ void draw_file_manager() {
                 selected = 0;
                 first_visible = 0;
             }
+            continue;
+        }
+        if (*character == 'd' && count > 0 && marks.total(count) > 1) {
+            status_message = delete_marked(current_directory, marks, count);
+            marks.clear();
             continue;
         }
         if (*character == 'd' && count > 0) {
@@ -829,8 +2352,10 @@ void draw_file_manager() {
             continue;
         }
         if (*character == 'j' || *character == 's') {
+            marks.clear();
             if (count > 0 && selected + 1 < count) ++selected;
         } else if (*character == 'k' || *character == 'w') {
+            marks.clear();
             if (selected > 0) --selected;
         } else if (*character == '\n' && count > 0) {
             FS::DirectoryEntry entry{};
@@ -970,6 +2495,7 @@ void draw_wifi() {
     std::size_t password_len = 0;
     password[0] = '\0';
     constexpr std::size_t VISIBLE = 8;
+    std::size_t net_first = 0;   // first network showing; the list scrolls past 8
 
     auto set_message = [&](const char* text, bool error) {
         std::size_t i = 0;
@@ -1063,11 +2589,15 @@ void draw_wifi() {
             } else if (manager.network_count() == 0) {
                 surface::draw_text(frame.x + 32, frame.y + 160, "NO NETWORKS FOUND - PRESS R", MUTED, 1);
             }
-            for (std::size_t i = 0; i < manager.network_count() && i < VISIBLE; ++i) {
-                const wifi::Network& net = manager.network(i);
+            if (net_first > scrollbar::max_first(manager.network_count(), VISIBLE))
+                net_first = scrollbar::max_first(manager.network_count(), VISIBLE);
+            const std::size_t net_width = manager.network_count() > VISIBLE ? frame.width - 80
+                                                                              : frame.width - 48;
+            for (std::size_t i = 0; i < VISIBLE && net_first + i < manager.network_count(); ++i) {
+                const wifi::Network& net = manager.network(net_first + i);
                 const std::size_t y = frame.y + 150 + i * 24;
                 const bool active = up && wifi::detail::same(net.ssid, manager.connected_ssid());
-                if (active) surface::fill_pixel_rect(frame.x + 24, y - 4, frame.width - 48, 22,
+                if (active) surface::fill_pixel_rect(frame.x + 24, y - 4, net_width, 22,
                                                      {208, 232, 232});
                 char num[3] = {static_cast<char>('1' + i), '\0', '\0'};
                 surface::draw_text(frame.x + 32, y, num, MUTED, 1);
@@ -1083,6 +2613,8 @@ void draw_wifi() {
                 if (active) surface::draw_text(frame.x + 430, y, "CONNECTED", TEAL, 1);
                 else if (manager.is_saved(net.ssid)) surface::draw_text(frame.x + 430, y, "SAVED", MUTED, 1);
             }
+            draw_scrollbar(frame.x + frame.width - 52, frame.y + 146, VISIBLE * 24,
+                           manager.network_count(), VISIBLE, net_first);
             if (message[0]) surface::draw_text(frame.x + 32, frame.y + 350, message,
                                                message_is_error ? CORAL : TEAL, 1);
             draw_button(frame.x + 32, frame.y + 372, 130, "R  REFRESH");
@@ -1092,7 +2624,7 @@ void draw_wifi() {
                 surface::draw_text(frame.x + 100, frame.y + frame.height - 25,
                                    "NO DISK - NOT SAVED", CORAL, 1);
         }
-        surface::present();
+        present_frame(frame);
 
         const UiEvent event = wait_ui_event();
         bool escape = false;
@@ -1111,9 +2643,12 @@ void draw_wifi() {
                                 frame.width - 48, 22))
                         c = static_cast<char>('1' + i);
             } else {
-                for (std::size_t i = 0; i < manager.network_count() && i < VISIBLE; ++i)
+                if (scrollbar_click(frame.x + frame.width - 52, frame.y + 146, VISIBLE * 24,
+                                    event.x, event.y, manager.network_count(), VISIBLE, net_first))
+                    continue;                      // scrolled the list
+                for (std::size_t i = 0; i < VISIBLE && net_first + i < manager.network_count(); ++i)
                     if (in_rect(event.x, event.y, frame.x + 24, frame.y + 146 + i * 24,
-                                frame.width - 48, 22))
+                                manager.network_count() > VISIBLE ? frame.width - 80 : frame.width - 48, 22))
                         c = static_cast<char>('1' + i);
                 if (in_rect(event.x, event.y, frame.x + 32, frame.y + 372, 130, 26)) c = 'r';
                 else if (in_rect(event.x, event.y, frame.x + 174, frame.y + 372, 150, 26)) c = 'd';
@@ -1122,6 +2657,17 @@ void draw_wifi() {
             if (!escape && c == 0) continue; // click on nothing
         } else if (event.scancode == 0x01) {
             escape = true;
+        } else if (event.scancode == input::SC_WHEEL_UP || event.scancode == input::SC_WHEEL_DOWN) {
+            if (mode == WifiMode::List) wheel_scroll(event.scancode, manager.network_count(), VISIBLE, net_first);
+            continue;
+        } else if (auto arrow = input::decode_arrow_key(event.scancode)) {
+            // Up/Down scroll the network list a row at a time.
+            if (mode == WifiMode::List) {
+                if (*arrow == input::ArrowKey::Up && net_first > 0) --net_first;
+                else if (*arrow == input::ArrowKey::Down &&
+                         net_first < scrollbar::max_first(manager.network_count(), VISIBLE)) ++net_first;
+            }
+            continue;
         } else {
             auto character = input::scancode_to_ascii(event.scancode);
             if (!character) continue;
@@ -1148,6 +2694,11 @@ void draw_wifi() {
                 mode = WifiMode::List;
                 password_len = 0;
                 password[0] = '\0';
+            } else if (c == input::KEY_PASTE) {
+                const char* source = clipboard_as_text(false);
+                for (std::size_t i = 0; source[i] != '\0' && password_len < wifi::MAX_PASSPHRASE; ++i)
+                    if (source[i] >= 32 && source[i] <= 126) password[password_len++] = source[i];
+                password[password_len] = '\0';
             } else if (c >= 32 && password_len < wifi::MAX_PASSPHRASE) {
                 password[password_len++] = c;
                 password[password_len] = '\0';
@@ -1174,7 +2725,7 @@ void draw_wifi() {
         }
 
         if (c >= '1' && c <= '8') {
-            const std::size_t i = static_cast<std::size_t>(c - '1');
+            const std::size_t i = net_first + static_cast<std::size_t>(c - '1');
             if (i >= manager.network_count()) continue;
             const wifi::Network net = manager.network(i);
             if (net.security == wifi::Security::Open || manager.is_saved(net.ssid)) {
@@ -1238,7 +2789,7 @@ void draw_settings() {
         surface::draw_text(frame.x + 54, frame.y + 312, status, MUTED, 1);
         surface::draw_text(frame.x + 54, frame.y + 356,
                            "THE THEME APPLIES WHEN YOU RETURN TO THE DESKTOP", MUTED, 1);
-        surface::present();
+        present_frame(frame);
 
         const UiEvent event = wait_ui_event();
         char choice = 0;
@@ -1266,12 +2817,34 @@ void draw_settings() {
 // command engine as the text-mode terminal, but inside an app frame: each
 // command is one line of input, its output is appended to a scrolling
 // buffer, and the prompt is "<computer>@shell~$".
-constexpr std::size_t TERM_LINES = 14;
+// History kept for scrolling back: far more lines than fit on the screen.
+constexpr std::size_t TERM_LINES = 200;
 constexpr std::size_t TERM_COLS = 74;
 char term_lines[TERM_LINES][TERM_COLS];
 std::size_t term_head = 0;   // index of the next line to write
 std::size_t term_used = 0;   // lines currently held (up to TERM_LINES)
 bool term_app_open = false;  // lets Ctrl+Alt+T in the desktop loop know
+// Scroll-back: how many screen rows the view is moved up from the bottom.
+// term_draw() clamps it and records the geometry the click handler needs.
+std::size_t term_back = 0;
+std::size_t term_max_back = 0;   // largest useful term_back right now
+std::size_t term_rows_total = 0; // screen rows of history, after wrapping
+std::size_t term_rows_shown = 0; // history rows that fit above the prompt
+constexpr std::size_t TERM_BAR_W = 12;
+std::size_t term_view_skip = 0;     // wrapped rows above the first one showing
+std::size_t term_view_columns = 1;  // characters per row at the last draw
+// Text selected by dragging: from (row, column) A to B, rows counted from the
+// top of the history as wrapped on screen.
+bool term_sel_on = false;
+std::size_t term_sel_ar = 0, term_sel_ac = 0, term_sel_br = 0, term_sel_bc = 0;
+// The selection with its start before its end; false when nothing is selected.
+bool term_sel_span(std::size_t& r0, std::size_t& c0, std::size_t& r1, std::size_t& c1) {
+    if (!term_sel_on) return false;
+    const bool a_first = term_sel_ar < term_sel_br || (term_sel_ar == term_sel_br && term_sel_ac <= term_sel_bc);
+    r0 = a_first ? term_sel_ar : term_sel_br;  c0 = a_first ? term_sel_ac : term_sel_bc;
+    r1 = a_first ? term_sel_br : term_sel_ar;  c1 = a_first ? term_sel_bc : term_sel_ac;
+    return r0 != r1 || c0 != c1;
+}
 
 void term_push_line(const char* text) {
     // A command's output can contain embedded newlines (e.g. cat of a file
@@ -1296,7 +2869,77 @@ void term_clear() {
         for (std::size_t c = 0; c < TERM_COLS; ++c) term_lines[r][c] = '\0';
     term_head = 0;
     term_used = 0;
+    term_sel_on = false;
 }
+// The output line shown on wrapped screen row `visual_row` (counted from the
+// top of the history), or nullptr past the end.
+const char* term_line_at(std::size_t visual_row) {
+    std::size_t seen = 0;
+    for (std::size_t r = 0; r < term_used; ++r) {
+        const auto row = (term_head + TERM_LINES - term_used + r) % TERM_LINES;
+        const auto len = text_length(term_lines[row]);
+        const std::size_t rows_here = len ? (len + term_view_columns - 1) / term_view_columns : 1;
+        if (visual_row < seen + rows_here) return term_lines[row];
+        seen += rows_here;
+    }
+    return nullptr;
+}
+
+// Copies the dragged-over text (rows joined with new lines).
+bool term_copy_selection() {
+    std::size_t r0, c0, r1, c1;
+    if (!term_sel_span(r0, c0, r1, c1)) return false;
+    char buffer[clipboard::TEXT_CAPACITY];
+    std::size_t n = 0, vr = 0;
+    for (std::size_t r = 0; r < term_used; ++r) {
+        const auto row = (term_head + TERM_LINES - term_used + r) % TERM_LINES;
+        const auto len = text_length(term_lines[row]);
+        for (std::size_t offset = 0; offset < len || offset == 0; offset += term_view_columns, ++vr) {
+            if (vr < r0 || vr > r1) continue;
+            const std::size_t seg = len - offset < term_view_columns ? len - offset : term_view_columns;
+            std::size_t from = vr == r0 ? c0 : 0;
+            std::size_t to = vr == r1 ? c1 : seg;
+            if (to > seg) to = seg;
+            if (vr > r0 && n + 1 < sizeof(buffer)) buffer[n++] = '\n';
+            for (std::size_t i = from; i < to && n + 1 < sizeof(buffer); ++i) buffer[n++] = term_lines[row][offset + i];
+        }
+    }
+    buffer[n] = '\0';
+    return n > 0 && clipboard::set_text(buffer, n);
+}
+
+// Copies the most recent output (as many whole lines as fit the clipboard).
+bool term_copy_output() {
+    char buffer[clipboard::TEXT_CAPACITY];
+    std::size_t count = 0, total = 0;
+    for (std::size_t k = 0; k < term_used; ++k) {
+        const auto row = (term_head + TERM_LINES - 1 - k) % TERM_LINES;
+        const std::size_t need = text_length(term_lines[row]) + (count ? 1 : 0);
+        if (total + need > clipboard::TEXT_CAPACITY - 1) break;
+        total += need;
+        ++count;
+    }
+    std::size_t n = 0;
+    for (std::size_t j = count; j > 0; --j) {
+        const auto row = (term_head + TERM_LINES - j) % TERM_LINES;
+        if (n) buffer[n++] = '\n';
+        for (std::size_t i = 0; term_lines[row][i] != '\0'; ++i) buffer[n++] = term_lines[row][i];
+    }
+    buffer[n] = '\0';
+    return clipboard::set_text(buffer, n);
+}
+
+// Types the clipboard into the command line: text as it is (new lines become
+// spaces), or the path of a copied file or folder.
+void term_paste_into(char* input_text, std::size_t& input_len, std::size_t capacity) {
+    const char* source = clipboard_as_text(false);
+    for (std::size_t i = 0; source[i] != '\0' && input_len + 1 < capacity; ++i) {
+        const char c = source[i] == '\n' ? ' ' : source[i];
+        if (c >= 32 && c <= 126) input_text[input_len++] = c;
+    }
+    input_text[input_len] = '\0';
+}
+
 void term_draw(const AppFrame& frame, const char* input_text,
                const char* prompt) {
     if (frame.width <= 48 || frame.height <= 100) return;
@@ -1315,23 +2958,58 @@ void term_draw(const AppFrame& frame, const char* input_text,
         const auto len = text_length(term_lines[row]);
         total += len ? (len + columns - 1) / columns : 1;
     }
-    const std::size_t skip = total >= rows ? total - rows + 1 : 0;
+    const std::size_t max_skip = total >= rows ? total - rows + 1 : 0;
+    if (term_back > max_skip) term_back = max_skip;
+    const std::size_t skip = max_skip - term_back;
+    term_max_back = max_skip;
+    term_rows_total = total;
+    term_rows_shown = rows - 1;
+    term_view_skip = skip;
+    term_view_columns = columns;
     std::size_t seen = 0, y = frame.y + 76;
     for (std::size_t r = 0; r < term_used; ++r) {
         const auto row = (term_head + TERM_LINES - term_used + r) % TERM_LINES;
         const auto len = text_length(term_lines[row]);
         for (std::size_t offset = 0; offset < len || offset == 0; offset += columns) {
             if (seen++ < skip) continue;
+            if (y >= frame.y + 76 + (rows - 1) * 16) break; // scrolled back: the prompt stays at the bottom
             char line[TERM_COLS] = {};
             for (std::size_t i = 0; i < columns && offset + i < len; ++i)
                 line[i] = term_lines[row][offset + i];
+            {
+                // Selected characters get a highlight behind them.
+                std::size_t r0, c0, r1, c1;
+                const std::size_t vr = seen - 1;
+                if (term_sel_span(r0, c0, r1, c1) && vr >= r0 && vr <= r1) {
+                    const std::size_t seg = len - offset < columns ? len - offset : columns;
+                    std::size_t from = vr == r0 ? c0 : 0;
+                    std::size_t to = vr == r1 ? c1 : seg;
+                    if (to > seg) to = seg;
+                    if (from < to)
+                        surface::fill_pixel_rect(frame.x + 24 + from * surface::text_advance(1), y,
+                                                 (to - from) * surface::text_advance(1), 16, {52, 84, 132});
+                }
+            }
             surface::draw_text(frame.x + 24, y, line, foreground, 1, font);
             y += 16;
         }
     }
+    desktop-mouse-ui
+    if (max_skip > 0) {
+        // Scrollbar on the right edge, only while there is history to scroll.
+        const std::size_t track_h = term_rows_shown * 16;
+        const std::size_t bar_x = frame.x + frame.width - 16 - TERM_BAR_W;
+        surface::fill_pixel_rect(bar_x, frame.y + 76, TERM_BAR_W, track_h, {38, 38, 38});
+        surface::fill_pixel_rect(bar_x + 2,
+            frame.y + 76 + scrollbar::thumb_offset(track_h, total, term_rows_shown, skip),
+            TERM_BAR_W - 4, scrollbar::thumb_height(track_h, total, term_rows_shown),
+            term_back ? green : Color{110, 110, 110});
+    }
+
     // The prompt moves as output grows; replace its old hit region.
     fx::clear();
     if (frame.width >= 46) fx::add(frame.x + frame.width - 46, frame.y + 8, 40, 40);
+    main
     const auto prompt_len = text_length(prompt);
     const auto input_len = text_length(input_text);
     if (prompt_len < columns) {
@@ -1346,12 +3024,13 @@ void term_draw(const AppFrame& frame, const char* input_text,
     } else {
         surface::draw_text(frame.x + 24, y, prompt + prompt_len - columns, green, 1, font);
     }
-    surface::present();
+    present_frame(frame);
 }
 void draw_terminal() {
     term_app_open = true;
     AppFrame frame = draw_frame("TERMINAL", "ECMXS - TYPE HLP FOR COMMANDS", true);
     term_clear();
+    term_back = 0;
     term_push_line("Welcome to the Zanop Terminal");
     term_push_line("Zanop ECMXS does not come with any liability of any kind.");
     term_push_line("All guides are in the wiki of our GitHub Organization at");
@@ -1377,8 +3056,149 @@ void draw_terminal() {
     while (true) {
         const std::uint8_t scancode = input::read_scancode();
         if (scancode == 0x01 || is_close_click(frame, scancode)) break; // ESC or close square
+        // Scroll back through the output: mouse wheel (3 rows), Up/Down arrows
+        // (1 row), or a click on the scrollbar. Typing returns to the bottom.
+        if (scancode == input::SC_WHEEL_UP || scancode == input::SC_WHEEL_DOWN) {
+            if (scancode == input::SC_WHEEL_UP) term_back += 3;
+            else term_back = term_back > 3 ? term_back - 3 : 0;
+            term_draw(frame, input_text, prompt);
+            continue;
+        }
+        if (scancode == input::SC_MOUSE_CLICK) {
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            const std::size_t bar_x = frame.x + frame.width - 16 - TERM_BAR_W;
+            const std::size_t track_h = term_rows_shown * 16;
+            if (term_max_back > 0 && in_rect(cx, cy, bar_x, frame.y + 76, TERM_BAR_W, track_h)) {
+                const std::size_t skip = scrollbar::first_for_click(
+                    track_h, term_rows_total, term_rows_shown,
+                    static_cast<std::size_t>(cy) - (frame.y + 76));
+                term_back = term_max_back - (skip > term_max_back ? term_max_back : skip);
+                term_draw(frame, input_text, prompt);
+            } else if (cx >= static_cast<int>(frame.x + 8) && cx < static_cast<int>(bar_x) &&
+                       cy >= static_cast<int>(frame.y + 76) &&
+                       cy < static_cast<int>(frame.y + 76 + term_rows_shown * 16)) {
+                // Press in the output: dragging selects text.
+                const std::size_t adv = surface::text_advance(1);
+                auto pointer_row = [&]() {
+                    const int rel = pointer::cursor_y - static_cast<int>(frame.y + 76);
+                    std::size_t r = rel <= 0 ? 0 : static_cast<std::size_t>(rel) / 16;
+                    if (r + 1 > term_rows_shown) r = term_rows_shown ? term_rows_shown - 1 : 0;
+                    return term_view_skip + r;
+                };
+                auto pointer_col = [&]() {
+                    const int rel = pointer::cursor_x - static_cast<int>(frame.x + 24);
+                    std::size_t c = rel <= 0 ? 0 : (static_cast<std::size_t>(rel) + adv / 2) / adv;
+                    return c > term_view_columns ? term_view_columns : c;
+                };
+                term_sel_ar = term_sel_br = pointer_row();
+                term_sel_ac = term_sel_bc = pointer_col();
+                term_sel_on = true;
+                unsigned tick = 0;
+                while (pointer::left_down) {
+                    (void)input::try_read_scancode();
+                    const int top = static_cast<int>(frame.y + 76);
+                    const int bottom = top + static_cast<int>(term_rows_shown * 16);
+                    if (pointer::cursor_y < top && term_back < term_max_back && ++tick % 30000 == 0) {
+                        ++term_back; term_draw(frame, input_text, prompt); continue;
+                    }
+                    if (pointer::cursor_y > bottom && term_back > 0 && ++tick % 30000 == 0) {
+                        --term_back; term_draw(frame, input_text, prompt); continue;
+                    }
+                    const std::size_t r = pointer_row(), c = pointer_col();
+                    if (r != term_sel_br || c != term_sel_bc) {
+                        term_sel_br = r; term_sel_bc = c;
+                        term_draw(frame, input_text, prompt);
+                    }
+                }
+                std::size_t r0, c0, r1, c1;
+                if (!term_sel_span(r0, c0, r1, c1)) term_sel_on = false;
+                term_draw(frame, input_text, prompt);
+            } else if (term_sel_on) {
+                term_sel_on = false;
+                term_draw(frame, input_text, prompt);
+            }
+            continue;
+        }
+        if (scancode == input::SC_MOUSE_RIGHT) {
+            // Right-click: copy the line under the pointer, the latest output or
+            // the command being typed; paste into the command line; clear.
+            enum { T_SEL, T_LINE, T_OUTPUT, T_INPUT, T_PASTE, T_CLEAR };
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            const char* line = nullptr;
+            if (cy >= static_cast<int>(frame.y + 76) &&
+                (static_cast<std::size_t>(cy) - (frame.y + 76)) / 16 < term_rows_shown) {
+                line = term_line_at(term_view_skip + (static_cast<std::size_t>(cy) - (frame.y + 76)) / 16);
+            }
+            const char* labels[6];
+            int actions[6];
+            std::size_t n = 0;
+            { std::size_t a, b, c, d; if (term_sel_span(a, b, c, d)) { labels[n] = "COPY SELECTION"; actions[n++] = T_SEL; } }
+            if (line && line[0]) { labels[n] = "COPY LINE"; actions[n++] = T_LINE; }
+            if (term_used > 0) { labels[n] = "COPY OUTPUT"; actions[n++] = T_OUTPUT; }
+            if (input_len > 0) { labels[n] = "COPY COMMAND"; actions[n++] = T_INPUT; }
+            if (clipboard::has_contents()) { labels[n] = "PASTE"; actions[n++] = T_PASTE; }
+            labels[n] = "CLEAR SCREEN"; actions[n++] = T_CLEAR;
+            const int choice = context_menu(cx, cy, labels, n);
+            if (choice >= 0) {
+                if (actions[choice] == T_SEL) term_copy_selection();
+                else if (actions[choice] == T_LINE) clipboard::set_text(line, text_length(line));
+                else if (actions[choice] == T_OUTPUT) term_copy_output();
+                else if (actions[choice] == T_INPUT) clipboard::set_text(input_text, input_len);
+                else if (actions[choice] == T_CLEAR) { term_clear(); term_back = 0; }
+                else {
+                    // Text is typed in as it is (new lines become spaces); a copied
+                    // file or folder pastes its path.
+                    term_sel_on = false;
+                    term_paste_into(input_text, input_len, sizeof(input_text));
+                    term_back = 0;
+                }
+            }
+            term_draw(frame, input_text, prompt);
+            continue;
+        }
+        if (auto arrow = input::decode_arrow_key(scancode)) {
+            if (*arrow == input::ArrowKey::Up) ++term_back;
+            else if (*arrow == input::ArrowKey::Down && term_back > 0) --term_back;
+            else continue;
+            term_draw(frame, input_text, prompt);
+            continue;
+        }
         auto character = input::scancode_to_ascii(scancode);
         if (!character) continue;
+        if (*character == input::KEY_COPY || *character == input::KEY_CUT || *character == input::KEY_PASTE) {
+            // Ctrl+C copies the command being typed (or the latest output when
+            // there is none); Ctrl+X cuts the command; Ctrl+V pastes into it.
+            std::size_t sa, sb, sc, sd;
+            if (*character != input::KEY_PASTE && term_sel_span(sa, sb, sc, sd)) {
+                term_copy_selection();          // a selection is what gets copied
+                term_draw(frame, input_text, prompt);
+                continue;
+            }
+            term_sel_on = false;
+            if (*character == input::KEY_PASTE) term_paste_into(input_text, input_len, sizeof(input_text));
+            else {
+                if (input_len > 0) clipboard::set_text(input_text, input_len);
+                else if (*character == input::KEY_COPY) term_copy_output();
+                if (*character == input::KEY_CUT) { for (std::size_t i = 0; i <= input_len; ++i) input_text[i] = '\0'; input_len = 0; }
+            }
+            term_back = 0;
+            term_draw(frame, input_text, prompt);
+            continue;
+        }
+        if (*character == input::KEY_SELECT_ALL) {
+            term_sel_ar = 0; term_sel_ac = 0;
+            term_sel_br = term_rows_total ? term_rows_total - 1 : 0; term_sel_bc = term_view_columns;
+            term_sel_on = true;
+            term_draw(frame, input_text, prompt);
+            continue;
+        }
+        if (term_sel_on) term_sel_on = false;
+        if (term_back != 0) {            // any typing jumps back to the bottom
+            term_back = 0;
+            term_draw(frame, input_text, prompt);
+        }
         if (*character == '\b' || *character == 127) {
             if (input_len) {
                 --input_len;
@@ -1422,8 +3242,8 @@ void draw_about() {
         surface::draw_text(frame.x + 40, frame.y + 130, "ZANOP DESKTOP OS", {12, 24, 36}, 2);
         surface::draw_text(frame.x + 40, frame.y + 170, "BUILD CHICAGO (C++)", MUTED, 1);
         surface::draw_text(frame.x + 40, frame.y + 196, "SETTINGS HOLDS THE THEME AND WI-FI.", MUTED, 1);
-        surface::present();
-        std::uint8_t code = input::read_scancode();
+        present_frame(frame);
+        std::uint8_t code = read_press();
         if (code == 0x01 || is_close_click(frame, code)) return;
     }
 }
@@ -1438,6 +3258,258 @@ void run_graphical_app(const char* name) {
     else if (name[0] == 's' && name[1] == 'e') draw_settings();
     else if (name[0] == 's') draw_snake();
     else if (name[0] == 't') draw_terminal();
+}
+
+} // namespace desktop_shell
+
+namespace desktop_shell {
+namespace {
+
+// Things the user creates on the desktop live in this folder.
+constexpr const char* DESKTOP_DIR = "/Desktop";
+constexpr std::size_t DESKTOP_COLUMNS = 3;
+constexpr std::size_t DESKTOP_ROWS = 4;
+constexpr std::size_t DESKTOP_MAX = DESKTOP_COLUMNS * DESKTOP_ROWS;
+constexpr int DESKTOP_X = 232, DESKTOP_Y = 100, DESKTOP_DX = 100, DESKTOP_DY = 92;
+const char* g_desktop_notice = nullptr;
+selection::Marks g_desktop_marks;     // desktop items that are selected
+bool g_band_active = false;           // a selection rectangle is being dragged
+int g_band_x0 = 0, g_band_y0 = 0, g_band_x1 = 0, g_band_y1 = 0;
+int g_pending = -1;        // desktop menu choice waiting to run
+int g_pending_hit = -1;    // desktop item it applies to
+
+std::size_t desktop_count() {
+    if (!FS::is_directory(DESKTOP_DIR)) return 0;
+    const std::size_t n = FS::directory_entry_count(DESKTOP_DIR);
+    return n < DESKTOP_MAX ? n : DESKTOP_MAX;
+}
+
+void desktop_slot(std::size_t index, int& x, int& y) {
+    x = DESKTOP_X + static_cast<int>(index / DESKTOP_ROWS) * DESKTOP_DX;
+    y = DESKTOP_Y + static_cast<int>(index % DESKTOP_ROWS) * DESKTOP_DY;
+}
+
+int desktop_item_at(int px, int py) {
+    const std::size_t count = desktop_count();
+    for (std::size_t i = 0; i < count; ++i) {
+        int x, y;
+        desktop_slot(i, x, y);
+        if (px >= x - 8 && px < x + 76 && py >= y - 4 && py < y + 68) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+} // namespace
+
+// Paints the folders and files that live on the desktop.
+void draw_desktop_items() {
+    if (!surface::graphics_available()) return;
+    const std::size_t count = desktop_count();
+    for (std::size_t i = 0; i < count; ++i) {
+        FS::DirectoryEntry entry{};
+        if (!FS::directory_entry(DESKTOP_DIR, i, entry)) continue;
+        int x, y;
+        desktop_slot(i, x, y);
+        fx::add(x - 8, y - 4, 84, 72);
+        const std::size_t ux = static_cast<std::size_t>(x), uy = static_cast<std::size_t>(y);
+        if (g_desktop_marks.get(i)) {
+            surface::fill_pixel_rect(ux - 8, uy - 4, 84, 72, {36, 92, 112});
+            surface::fill_pixel_rect(ux - 8, uy - 4, 84, 2, TEAL);
+            surface::fill_pixel_rect(ux - 8, uy + 66, 84, 2, TEAL);
+            surface::fill_pixel_rect(ux - 8, uy - 4, 2, 72, TEAL);
+            surface::fill_pixel_rect(ux + 74, uy - 4, 2, 72, TEAL);
+        }
+        if (entry.is_directory) {
+            surface::fill_pixel_rect(ux, uy + 4, 22, 8, {226, 176, 76});
+            surface::fill_pixel_rect(ux, uy + 10, 56, 38, {240, 196, 92});
+        } else {
+            surface::fill_pixel_rect(ux + 8, uy, 40, 48, {250, 249, 239});
+            surface::fill_pixel_rect(ux + 14, uy + 12, 28, 3, {150, 170, 175});
+            surface::fill_pixel_rect(ux + 14, uy + 22, 28, 3, {150, 170, 175});
+            surface::fill_pixel_rect(ux + 14, uy + 32, 20, 3, {150, 170, 175});
+        }
+        char label[16];
+        std::size_t n = 0;
+        for (; entry.name[n] != '\0' && n < 14; ++n) label[n] = entry.name[n];
+        label[n] = '\0';
+        surface::draw_text(ux, uy + 56, label, {255, 255, 255}, 1);
+    }
+    if (g_band_active) {                       // the rectangle being dragged
+        const int lo_x = g_band_x0 < g_band_x1 ? g_band_x0 : g_band_x1;
+        const int hi_x = g_band_x0 < g_band_x1 ? g_band_x1 : g_band_x0;
+        const int lo_y = g_band_y0 < g_band_y1 ? g_band_y0 : g_band_y1;
+        const int hi_y = g_band_y0 < g_band_y1 ? g_band_y1 : g_band_y0;
+        const std::size_t bx = static_cast<std::size_t>(lo_x), by = static_cast<std::size_t>(lo_y);
+        const std::size_t bw = static_cast<std::size_t>(hi_x - lo_x) + 1, bh = static_cast<std::size_t>(hi_y - lo_y) + 1;
+        surface::fill_pixel_rect(bx, by, bw, 1, TEAL);
+        surface::fill_pixel_rect(bx, by + bh - 1, bw, 1, TEAL);
+        surface::fill_pixel_rect(bx, by, 1, bh, TEAL);
+        surface::fill_pixel_rect(bx + bw - 1, by, 1, bh, TEAL);
+    }
+}
+
+// Left click on a desktop item: true when it was one (Files opens on the desktop folder).
+bool desktop_open_at(int px, int py) {
+    if (desktop_item_at(px, py) < 0) return false;
+    for (std::size_t i = 0; DESKTOP_DIR[i] != '\0' || i == 0; ++i) {
+        g_files_start[i] = DESKTOP_DIR[i];
+        if (DESKTOP_DIR[i] == '\0') break;
+    }
+    return true;
+}
+
+// A left press on the desktop (not on a bar or an app icon). Ctrl+click toggles
+// an item; dragging draws a selection rectangle and selects the items it
+// touches; a plain click on an item opens it (Files on the desktop folder, as
+// before) and one on empty desktop clears the selection. `redraw(context)`
+// repaints the desktop. Returns true when Files should open.
+bool desktop_press(int px, int py, void (*redraw)(void*), void* context) {
+    const int hit = desktop_item_at(px, py);
+    if (input::ctrl_held() && hit >= 0) {
+        g_desktop_marks.toggle(static_cast<std::size_t>(hit));
+        redraw(context);
+        return false;
+    }
+    const selection::Marks before = g_desktop_marks;        // kept when Ctrl is held
+    const bool keep = input::ctrl_held();
+    bool moved = false;
+    int drawn_x = px, drawn_y = py;
+    while (pointer::left_down) {
+        (void)input::try_read_scancode();                  // keeps the pointer moving
+        const int dx = pointer::cursor_x - px, dy = pointer::cursor_y - py;
+        if (!moved && dx > -4 && dx < 4 && dy > -4 && dy < 4) continue;
+        moved = true;
+        const int mx = pointer::cursor_x - drawn_x, my = pointer::cursor_y - drawn_y;
+        if (g_band_active && mx > -3 && mx < 3 && my > -3 && my < 3) continue;
+        drawn_x = pointer::cursor_x;
+        drawn_y = pointer::cursor_y;
+        g_band_active = true;
+        g_band_x0 = px; g_band_y0 = py; g_band_x1 = drawn_x; g_band_y1 = drawn_y;
+        const int lo_x = px < drawn_x ? px : drawn_x, hi_x = px < drawn_x ? drawn_x : px;
+        const int lo_y = py < drawn_y ? py : drawn_y, hi_y = py < drawn_y ? drawn_y : py;
+        if (keep) g_desktop_marks = before; else g_desktop_marks.clear();
+        const std::size_t count = desktop_count();
+        for (std::size_t i = 0; i < count; ++i) {
+            int x, y;
+            desktop_slot(i, x, y);
+            if (x + 76 > lo_x && x - 8 < hi_x && y + 68 > lo_y && y - 4 < hi_y) g_desktop_marks.set(i, true);
+        }
+        redraw(context);
+    }
+    if (moved) {
+        g_band_active = false;
+        redraw(context);
+        return false;
+    }
+    if (hit >= 0) {
+        g_desktop_marks.set_range(static_cast<std::size_t>(hit), static_cast<std::size_t>(hit));
+        return desktop_open_at(px, py);
+    }
+    if (g_desktop_marks.total(desktop_count()) > 0) {
+        g_desktop_marks.clear();
+        redraw(context);
+    }
+    return false;
+}
+
+// Ctrl+C / Ctrl+A on the desktop.
+void desktop_copy_selected() {
+    g_menu_limited = false;
+    g_desktop_notice = g_desktop_marks.total(desktop_count()) > 0
+        ? copy_marked(DESKTOP_DIR, g_desktop_marks, desktop_count()) : "!SELECT SOMETHING ON THE DESKTOP FIRST";
+}
+void desktop_select_all() { g_desktop_marks.select_all(desktop_count()); }
+
+// Right click on the desktop: shows the menu and remembers the choice.
+// Returns true when Files should open on the desktop folder. Otherwise the
+// caller repaints the desktop and then calls desktop_run_pending().
+bool desktop_right_click(int px, int py) {
+    g_pending = -1;
+    g_menu_limited = false;
+    if (!FS::is_directory(DESKTOP_DIR)) FS::create_directory(DESKTOP_DIR);
+    const int hit = desktop_item_at(px, py);
+    if (hit >= 0 && !g_desktop_marks.get(static_cast<std::size_t>(hit)))
+        g_desktop_marks.set_range(static_cast<std::size_t>(hit), static_cast<std::size_t>(hit));
+    else if (hit < 0) g_desktop_marks.clear();
+    FS::DirectoryEntry entry{};
+    char entry_path[48] = {};
+    const char* labels[7];
+    FileAction actions[7];
+    std::size_t n = 0;
+    if (hit >= 0 && g_desktop_marks.total(desktop_count()) > 1) {
+        labels[n] = "COPY";   actions[n++] = FA_COPY;
+        labels[n] = "DELETE"; actions[n++] = FA_DELETE;
+    } else if (hit >= 0 && FS::directory_entry(DESKTOP_DIR, static_cast<std::size_t>(hit), entry) &&
+        append_path(entry_path, sizeof(entry_path), DESKTOP_DIR, entry.name)) {
+        labels[n] = "OPEN";   actions[n++] = FA_OPEN;
+        labels[n] = "COPY";   actions[n++] = FA_COPY;
+        labels[n] = "RENAME"; actions[n++] = FA_RENAME;
+        labels[n] = "DELETE"; actions[n++] = FA_DELETE;
+    } else {
+        labels[n] = "NEW FILE";     actions[n++] = FA_NEW_FILE;
+        labels[n] = "NEW FOLDER";   actions[n++] = FA_NEW_FOLDER;
+        labels[n] = "NEW DOCUMENT"; actions[n++] = FA_NEW_DOCUMENT;
+        labels[n] = "REFRESH";      actions[n++] = FA_REFRESH;
+    }
+    if (clipboard::has_contents()) { labels[n] = "PASTE"; actions[n++] = FA_PASTE; }
+    const int choice = context_menu(px, py, labels, n);
+    if (choice < 0) return false;
+    if (actions[choice] == FA_OPEN) return desktop_open_at(px, py);
+    g_pending = static_cast<int>(actions[choice]);
+    g_pending_hit = hit;
+    return false;
+}
+
+// Runs the action chosen in the desktop menu (after the desktop was repainted).
+void desktop_run_pending() {
+    if (g_pending < 0) return;
+    const FileAction action = static_cast<FileAction>(g_pending);
+    g_pending = -1;
+    if (desktop_count() >= DESKTOP_MAX &&
+        (action == FA_NEW_FILE || action == FA_NEW_FOLDER ||
+         action == FA_NEW_DOCUMENT || action == FA_PASTE)) {
+        g_desktop_notice = "!DESKTOP IS FULL (12 ITEMS)";
+        return;
+    }
+    if (g_desktop_marks.total(desktop_count()) > 1 && (action == FA_COPY || action == FA_DELETE)) {
+        if (action == FA_COPY) g_desktop_notice = copy_marked(DESKTOP_DIR, g_desktop_marks, desktop_count());
+        else {
+            g_desktop_notice = delete_marked(DESKTOP_DIR, g_desktop_marks, desktop_count());
+            g_desktop_marks.clear();
+        }
+        return;
+    }
+    if (action != FA_COPY) g_desktop_marks.clear();      // the items change: forget the selection
+    FS::DirectoryEntry entry{};
+    char entry_path[48] = {};
+    const bool have_entry = g_pending_hit >= 0 &&
+        FS::directory_entry(DESKTOP_DIR, static_cast<std::size_t>(g_pending_hit), entry) &&
+        append_path(entry_path, sizeof(entry_path), DESKTOP_DIR, entry.name);
+    g_desktop_notice = run_file_action(action, DESKTOP_DIR, have_entry ? &entry : nullptr, entry_path);
+}
+
+// Ctrl+V on the desktop: pastes into the desktop folder.
+void desktop_paste() {
+    g_menu_limited = false;
+    if (!FS::is_directory(DESKTOP_DIR)) FS::create_directory(DESKTOP_DIR);
+    if (!clipboard::has_contents()) g_desktop_notice = "!NOTHING TO PASTE";
+    else if (desktop_count() >= DESKTOP_MAX) g_desktop_notice = "!DESKTOP IS FULL (12 ITEMS)";
+    else g_desktop_notice = paste_into(DESKTOP_DIR);
+    g_desktop_marks.clear();
+}
+
+// Shows the result of the last desktop action for a moment.
+void desktop_show_notice() {
+    const char* message = g_desktop_notice;
+    g_desktop_notice = nullptr;
+    if (!message || !surface::graphics_available()) return;
+    const bool error = message[0] == '!';
+    if (error) ++message;
+    const std::size_t width = text_length(message) * 6 + 24;
+    surface::fill_pixel_rect(232, 56, width, 26, error ? Color{250, 226, 220} : Color{222, 240, 230});
+    surface::draw_text(244, 65, message, error ? CORAL : TEAL, 1);
+    surface::present();
+    fx::delay_ms(1300);
 }
 
 } // namespace desktop_shell
