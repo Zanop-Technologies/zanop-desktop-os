@@ -372,7 +372,7 @@ void draw_notes() {
     char note[256];
     clear_text(note, sizeof(note));
     std::size_t length = 0;
-    const char* saved_note = FS::read_file("/home/Documents/note.txt");
+    const char* saved_note = FS::read_file("/home/DOCS/NOTE.TXT");
     if (saved_note == nullptr) saved_note = FS::read_file("/note.txt");
     while (saved_note && saved_note[length] != '\0' && length < sizeof(note) - 1) {
         note[length] = saved_note[length];
@@ -416,7 +416,7 @@ void draw_notes() {
                     frame.x + frame.width - 110, frame.y + frame.height - 46, 80, 26);
         if (code == 0x01 || is_close_click(frame, code) || save_clicked) {
             note[length] = '\0';
-            FS::create_file("/home/Documents/note.txt", note);
+            FS::create_file("/home/DOCS/NOTE.TXT", note);
             saved = true;
             continue;
         }
