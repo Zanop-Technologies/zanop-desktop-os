@@ -22,6 +22,15 @@ int main() {
     CHECK(current.text_length == 0);               // a new copy replaces the old one
     CHECK(set_entry("/home", true) && current.is_directory);
     CHECK(!set_entry("", false));
+    CHECK(current.entry_count == 1 || !has_contents());   // the failed copy left the old one
+    begin_entries();
+    CHECK(add_entry("/a.txt", false) && add_entry("/docs", true) && add_entry("/b.txt", false));
+    CHECK(current.entry_count == 3 && current.directories[1] && !current.directories[2]);
+    CHECK(std::strcmp(current.paths[2], "/b.txt") == 0 && std::strcmp(current.path, "/a.txt") == 0);
+    CHECK(!add_entry("", false) && current.entry_count == 3);
+    for (unsigned i = 3; i < MAX_ENTRIES; ++i) CHECK(add_entry("/x", false));
+    CHECK(!add_entry("/overflow", false) && current.entry_count == MAX_ENTRIES);
+    CHECK(set_entry("/one", false) && current.entry_count == 1);
     char longp[80]; std::memset(longp, 'a', 79); longp[79] = 0;
     CHECK(!set_entry(longp, false));
     clear();

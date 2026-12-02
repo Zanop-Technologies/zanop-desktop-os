@@ -3,6 +3,7 @@
 #include "taskbar.hpp"
 #include "legacy_shell.hpp"
 #include "pointer.hpp"
+#include "selection.hpp"
 #include "fx.hpp"
 #include "scrollbar.hpp"
 #include "wifi.hpp"
@@ -373,6 +374,16 @@ const char* clipboard_as_text(bool file_contents) {
         const char* content = FS::read_file(current.path);
         return content != nullptr ? content : "";
     }
+    if (current.entry_count > 1) {            // several paths, separated by spaces
+        static char joined[clipboard::MAX_ENTRIES * (clipboard::PATH_CAPACITY + 1)];
+        std::size_t o = 0;
+        for (std::size_t i = 0; i < current.entry_count; ++i) {
+            if (i) joined[o++] = ' ';
+            for (std::size_t k = 0; current.paths[i][k] != '\0'; ++k) joined[o++] = current.paths[i][k];
+        }
+        joined[o] = '\0';
+        return joined;
+    }
     return current.path;
 }
 
@@ -546,14 +557,18 @@ void notes_migrate_legacy() {
 }
 
 const char* paste_into(const char* dir);   // defined with the Files app below
+const char* count_message(std::size_t n, const char* what, const char* tail = "",
+                          char* buffer = nullptr, std::size_t capacity = 0);
 
 // True if what is on the clipboard can go into the notes folder: some text, or
 // a .txt file (folders and other files are not notes).
 bool notes_can_paste() {
     using namespace clipboard;
     if (current.kind == Kind::Text) return true;
-    return current.kind == Kind::Entry && !current.is_directory &&
-           notes_files::has_txt_extension(base_name(current.path));
+    if (current.kind != Kind::Entry) return false;
+    for (std::size_t i = 0; i < current.entry_count; ++i)
+        if (current.directories[i] || !notes_files::has_txt_extension(base_name(current.paths[i]))) return false;
+    return current.entry_count > 0;
 }
 
 void notes_load_list(NoteList& list) {
@@ -896,6 +911,24 @@ const char* notes_edit(const char* file_name, bool is_new) {
     }
 }
 
+// Copies the selected notes (all marked ones, or just the highlighted row).
+const char* copy_notes(const NoteList& list, const selection::Marks& marks, std::size_t selected) {
+    const std::size_t total = marks.total(list.count);
+    if (total > clipboard::MAX_ENTRIES) return "!AT MOST 16 NOTES CAN BE COPIED AT ONCE";
+    std::size_t copied = 0;
+    for (std::size_t i = 0; i < list.count; ++i) {
+        const bool wanted = total > 0 ? marks.get(i) : i == selected;
+        if (!wanted) continue;
+        char path[48];
+        notes_path(path, sizeof(path), list.names[i]);
+        if (copied == 0) clipboard::begin_entries();
+        if (clipboard::add_entry(path, false)) ++copied;
+    }
+    if (copied == 0) return "!COULD NOT COPY THAT";
+    return copied == 1 ? "COPIED - CTRL+V OR RIGHT-CLICK TO PASTE"
+                       : count_message(copied, " NOTES COPIED - CTRL+V TO PASTE");
+}
+
 void draw_notes() {
     notes_migrate_legacy();
     static NoteList list;
@@ -903,12 +936,19 @@ void draw_notes() {
     std::size_t first_visible = 0;
     const char* status = nullptr;
     bool confirming_delete = false;
+    selection::Marks marks;            // notes selected by dragging or Ctrl+click
+    bool dragging = false;
+    bool drag_moved = false;
+    bool pending_open = false;
+    std::size_t drag_anchor = 0;
+    std::optional<char> drag_character;
     while (true) {
         notes_load_list(list);
         if (list.count == 0) selected = 0;
         else if (selected >= list.count) selected = list.count - 1;
         if (selected < first_visible) first_visible = selected;
         if (selected >= first_visible + 8) first_visible = selected - 7;
+        const std::size_t marked_total = marks.total(list.count);
 
         AppFrame frame = draw_frame("NOTES", "PICK A NOTE");
         surface::fill_pixel_rect(frame.x + 28, frame.y + 112, frame.width - 56,
@@ -926,6 +966,11 @@ void draw_notes() {
         }
         surface::draw_text(frame.x + 48, frame.y + 132,
                            "ENTER OPEN  N NEW  R RENAME  D DELETE  ESC BACK", MUTED, 1);
+        if (marked_total > 1) {
+            char label_text[24];
+            const char* label = count_message(marked_total, " SELECTED", "", label_text, sizeof(label_text));
+            surface::draw_text(frame.x + frame.width - 60 - text_length(label) * 6, frame.y + 132, label, TEAL, 1);
+        }
         if (list.count == 0) {
             surface::draw_text(frame.x + 48, frame.y + 160,
                                "NO NOTES YET - PRESS N TO MAKE ONE", MUTED, 1);
@@ -936,17 +981,23 @@ void draw_notes() {
             const std::size_t index = first_visible + row;
             const std::size_t row_y = frame.y + 158 + row * 32;
             fx::add(frame.x + 40, row_y - 4, list_row_width(frame, list.count), 26);
-            if (index == selected) {
+            const bool highlighted = index == selected || marks.get(index);
+            if (highlighted) {
                 surface::fill_pixel_rect(frame.x + 40, row_y - 4, list_row_width(frame, list.count), 26, {217, 238, 234});
             }
             surface::draw_text(frame.x + 54, row_y, list.names[index],
-                               index == selected ? INK : MUTED, 1);
+                               highlighted ? INK : MUTED, 1);
         }
         if (confirming_delete && list.count > 0) {
             char question[96];
             const char* lead = "DELETE ";
             std::size_t n = 0;
             for (; lead[n]; ++n) question[n] = lead[n];
+            if (marked_total > 1) {
+                char counted[24];
+                const char* text = count_message(marked_total, " NOTES", "", counted, sizeof(counted));
+                for (std::size_t i = 0; text[i]; ++i) question[n++] = text[i];
+            } else
             for (std::size_t i = 0; list.names[selected][i] && n + 1 < sizeof(question) - 22; ++i)
                 question[n++] = list.names[selected][i];
             const char* tail = "?  Y YES   N NO";
@@ -960,13 +1011,38 @@ void draw_notes() {
         }
         present_frame(frame);
 
-        const std::uint8_t code = read_press();
+        std::uint8_t code = 0;
+        while (true) {
+            if (dragging) {
+                // The button is held after pressing on a note: dragging over rows selects them.
+                (void)input::try_read_scancode();
+                if (!pointer::left_down) {
+                    dragging = false;
+                    if (pending_open && !drag_moved) drag_character = '\n';
+                    pending_open = false;
+                    break;
+                }
+                const std::size_t over = first_visible +
+                    selection::row_at(pointer::cursor_y, static_cast<int>(frame.y + 154), 32, visible);
+                if (over != selected) {
+                    drag_moved = true;
+                    pending_open = false;
+                    selected = over;
+                    marks.set_range(drag_anchor, over);
+                    break;
+                }
+                continue;
+            }
+            code = read_press();
+            break;
+        }
         if (is_close_click(frame, code)) return;
         if (code == 0x01) {
             if (confirming_delete) { confirming_delete = false; status = nullptr; continue; }
             return;
         }
-        std::optional<char> character;
+        std::optional<char> character = drag_character;
+        drag_character = std::nullopt;
         if (code == input::SC_MOUSE_CLICK) {
             const int cx = input::last_click_x();
             const int cy = input::last_click_y();
@@ -985,8 +1061,19 @@ void draw_notes() {
                 // A click on a row selects it; clicking the selected row opens it.
                 for (std::size_t row = 0; row < visible; ++row) {
                     if (in_rect(cx, cy, frame.x + 40, frame.y + 158 + row * 32 - 4, list_row_width(frame, list.count), 26)) {
-                        if (first_visible + row == selected) character = '\n';
-                        else selected = first_visible + row;
+                        const std::size_t clicked = first_visible + row;
+                        if (input::ctrl_held()) {
+                            if (marks.total(list.count) == 0) marks.set(selected, true);
+                            marks.toggle(clicked);
+                            selected = clicked;
+                        } else {
+                            pending_open = clicked == selected && marks.total(list.count) <= 1;
+                            marks.set_range(clicked, clicked);
+                            selected = clicked;
+                            drag_anchor = clicked;
+                            drag_moved = false;
+                            dragging = true;
+                        }
                         break;
                     }
                 }
@@ -1010,8 +1097,13 @@ void draw_notes() {
                     const char* labels[6];
                     int actions[6];
                     std::size_t n = 0;
-                    if (hit >= 0) {
-                        selected = first_visible + static_cast<std::size_t>(hit);
+                    if (hit >= 0 && (selected = first_visible + static_cast<std::size_t>(hit), !marks.get(selected))) {
+                        marks.set_range(selected, selected);
+                    }
+                    if (hit >= 0 && marks.total(list.count) > 1) {
+                        labels[n] = "COPY";   actions[n++] = M_COPY;
+                        labels[n] = "DELETE"; actions[n++] = M_DELETE;
+                    } else if (hit >= 0) {
                         labels[n] = "OPEN";   actions[n++] = M_OPEN;
                         labels[n] = "COPY";   actions[n++] = M_COPY;
                         labels[n] = "RENAME"; actions[n++] = M_RENAME;
@@ -1029,13 +1121,9 @@ void draw_notes() {
                         case M_DELETE: character = 'd'; break;
                         case M_NEW: character = 'n'; break;
                         case M_REFRESH: status = "REFRESHED"; break;
-                        case M_COPY: {
-                            char path[48];
-                            notes_path(path, sizeof(path), list.names[selected]);
-                            status = clipboard::set_entry(path, false)
-                                ? "COPIED - CTRL+V OR RIGHT-CLICK TO PASTE" : "!COULD NOT COPY THAT";
+                        case M_COPY:
+                            status = copy_notes(list, marks, selected);
                             break;
-                        }
                         default:
                             if (list.count >= NOTES_MAX) status = "!TOO MANY NOTES (32 AT MOST)";
                             else status = paste_into(NOTES_DIR);
@@ -1056,15 +1144,16 @@ void draw_notes() {
         }
         if (!character) continue;
         const char key = *character;
+        if (key == input::KEY_SELECT_ALL) {
+            if (!confirming_delete) marks.select_all(list.count);
+            continue;
+        }
         if (key == input::KEY_COPY || key == input::KEY_PASTE) {
             // Ctrl+C copies the selected note; Ctrl+V pastes a note or some text.
             if (confirming_delete) continue;
             if (key == input::KEY_COPY) {
                 if (list.count == 0) { status = "!NO NOTE SELECTED"; continue; }
-                char path[48];
-                notes_path(path, sizeof(path), list.names[selected]);
-                status = clipboard::set_entry(path, false)
-                    ? "COPIED - CTRL+V OR RIGHT-CLICK TO PASTE" : "!COULD NOT COPY THAT";
+                status = copy_notes(list, marks, selected);
             } else if (list.count >= NOTES_MAX) {
                 status = "!TOO MANY NOTES (32 AT MOST)";
             } else if (!clipboard::has_contents()) {
@@ -1077,11 +1166,23 @@ void draw_notes() {
             continue;
         }
         if (confirming_delete) {
-            if ((key == 'y' || key == 'Y') && list.count > 0) {
+            if ((key == 'y' || key == 'Y') && list.count > 0 && marked_total > 1) {
+                std::size_t deleted = 0;
+                for (std::size_t i = list.count; i-- > 0;) {
+                    if (!marks.get(i)) continue;
+                    char path[48];
+                    notes_path(path, sizeof(path), list.names[i]);
+                    if (FS::remove_file(path)) ++deleted;
+                }
+                marks.clear();
+                selected = 0;
+                status = deleted > 0 ? count_message(deleted, " NOTES DELETED") : "!COULD NOT DELETE THE NOTES";
+            } else if ((key == 'y' || key == 'Y') && list.count > 0) {
                 char path[48];
                 notes_path(path, sizeof(path), list.names[selected]);
                 status = FS::remove_file(path) ? "NOTE DELETED" : "COULD NOT DELETE THE NOTE";
                 if (selected > 0) --selected;
+                marks.clear();
             } else {
                 status = nullptr;
             }
@@ -1089,6 +1190,7 @@ void draw_notes() {
             continue;
         }
         status = nullptr;
+        if (key == 'j' || key == 's' || key == 'k' || key == 'w') marks.clear();
         if ((key == 'j' || key == 's') && selected + 1 < list.count) {
             ++selected;
         } else if ((key == 'k' || key == 'w') && selected > 0) {
@@ -1412,6 +1514,55 @@ bool remove_tree(const char* path, int depth) {
     return FS::remove_directory(path);
 }
 
+// "3" + " ITEMS PASTED" -> "3 ITEMS PASTED"; the text lives until the next call.
+const char* count_message(std::size_t n, const char* what, const char* tail,
+                          char* buffer, std::size_t capacity) {
+    static char shared[64];                 // used unless the caller brings its own buffer
+    if (buffer == nullptr) { buffer = shared; capacity = sizeof(shared); }
+    char digits[8];
+    std::size_t d = 0;
+    do { digits[d++] = static_cast<char>('0' + n % 10); n /= 10; } while (n > 0 && d < sizeof(digits));
+    std::size_t o = 0;
+    while (d > 0) buffer[o++] = digits[--d];
+    for (std::size_t i = 0; what[i] != '\0' && o + 1 < capacity; ++i) buffer[o++] = what[i];
+    for (std::size_t i = 0; tail[i] != '\0' && o + 1 < capacity; ++i) buffer[o++] = tail[i];
+    buffer[o] = '\0';
+    return buffer;
+}
+
+// Pastes one copied file or folder (`src`) into `dir`.
+const char* paste_entry(const char* dir, const char* src, bool src_is_dir) {
+    using namespace clipboard;
+    char target[48];
+    char name[48];
+    const char* source_name = base_name(src);
+    if (src_is_dir && is_inside(dir, src)) return "!CANNOT PASTE A FOLDER INTO ITSELF";
+    unsigned n = 0;
+    do {
+        ++n;
+        if (n == 1) {
+            std::size_t i = 0;
+            for (; source_name[i] != '\0' && i + 1 < sizeof(name); ++i) name[i] = source_name[i];
+            name[i] = '\0';
+        } else if (!copy_name(source_name, n - 1, name, sizeof(name))) {
+            return "!NAME TOO LONG";
+        }
+    } while (entry_exists(dir, name) && n < 99);
+    if (entry_exists(dir, name)) return "!TOO MANY COPIES";
+    if (!append_path(target, sizeof(target), dir, name)) return "!PATH TOO LONG";
+    if (!path_exists(src)) return "!THE COPIED ITEM IS GONE";
+    if (!FS::is_directory(src) && FS::is_mounted()) {
+        std::size_t size = 0;
+        if (FS::file_size(src, size) && size > COPY_BUFFER)
+            return "!FILE TOO BIG TO COPY (4096 BYTES AT MOST)";
+    }
+    if (!copy_tree(src, target, 0)) {
+        remove_tree(target, 0);                       // do not leave half a copy
+        return "!COULD NOT COPY (TOO BIG OR NO SPACE)";
+    }
+    return n == 1 ? "PASTED" : "PASTED AS A COPY";
+}
+
 // Pastes what is on the clipboard into `dir`; returns a status message (a
 // leading '!' marks an error).
 const char* paste_into(const char* dir) {
@@ -1434,32 +1585,18 @@ const char* paste_into(const char* dir) {
         if (!append_path(target, sizeof(target), dir, name)) return "!PATH TOO LONG";
         return FS::create_file(target, current.text) ? "PASTED AS A NEW DOCUMENT" : "!COULD NOT PASTE";
     }
-    const char* source_name = base_name(current.path);
-    if (current.is_directory && is_inside(dir, current.path)) return "!CANNOT PASTE A FOLDER INTO ITSELF";
-    unsigned n = 0;
-    do {
-        ++n;
-        if (n == 1) {
-            std::size_t i = 0;
-            for (; source_name[i] != '\0' && i + 1 < sizeof(name); ++i) name[i] = source_name[i];
-            name[i] = '\0';
-        } else if (!copy_name(source_name, n - 1, name, sizeof(name))) {
-            return "!NAME TOO LONG";
-        }
-    } while (entry_exists(dir, name) && n < 99);
-    if (entry_exists(dir, name)) return "!TOO MANY COPIES";
-    if (!append_path(target, sizeof(target), dir, name)) return "!PATH TOO LONG";
-    if (!path_exists(current.path)) return "!THE COPIED ITEM IS GONE";
-    if (!FS::is_directory(current.path) && FS::is_mounted()) {
-        std::size_t size = 0;
-        if (FS::file_size(current.path, size) && size > COPY_BUFFER)
-            return "!FILE TOO BIG TO COPY (4096 BYTES AT MOST)";
+    if (current.entry_count <= 1) return paste_entry(dir, current.path, current.is_directory);
+    // Several items: paste each, and report how many went in.
+    std::size_t done = 0;
+    const char* first_error = nullptr;
+    for (std::size_t i = 0; i < current.entry_count; ++i) {
+        const char* message = paste_entry(dir, current.paths[i], current.directories[i]);
+        if (message[0] == '!') { if (first_error == nullptr) first_error = message; }
+        else ++done;
     }
-    if (!copy_tree(current.path, target, 0)) {
-        remove_tree(target, 0);                       // do not leave half a copy
-        return "!COULD NOT COPY (TOO BIG OR NO SPACE)";
-    }
-    return n == 1 ? "PASTED" : "PASTED AS A COPY";
+    if (done == 0) return first_error != nullptr ? first_error : "!COULD NOT PASTE";
+    return count_message(done, done == 1 ? " ITEM PASTED" : " ITEMS PASTED",
+                         first_error != nullptr ? " (SOME FAILED)" : "");
 }
 
 // Asks for a name for a new or renamed file or folder. `suffix` (e.g. ".TXT")
@@ -1594,6 +1731,42 @@ const char* run_file_action(FileAction action, const char* dir,
          : action == FA_NEW_DOCUMENT ? "DOCUMENT CREATED" : "FILE CREATED";
 }
 
+// Copies the marked entries of folder `dir` (entry i = row i) to the clipboard.
+const char* copy_marked(const char* dir, const selection::Marks& marks, std::size_t count) {
+    const std::size_t total = marks.total(count);
+    if (total == 0) return "!NOTHING SELECTED";
+    if (total > clipboard::MAX_ENTRIES) return "!AT MOST 16 ITEMS CAN BE COPIED AT ONCE";
+    bool started = false;
+    std::size_t copied = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!marks.get(i)) continue;
+        FS::DirectoryEntry entry{};
+        char path[48];
+        if (!FS::directory_entry(dir, i, entry) || !append_path(path, sizeof(path), dir, entry.name)) continue;
+        if (!started) { clipboard::begin_entries(); started = true; }
+        if (clipboard::add_entry(path, entry.is_directory)) ++copied;
+    }
+    if (copied == 0) return "!COULD NOT COPY THAT";
+    return copied == 1 ? "COPIED - CTRL+V OR RIGHT-CLICK TO PASTE"
+                       : count_message(copied, " ITEMS COPIED - CTRL+V TO PASTE");
+}
+
+// Deletes the marked entries of folder `dir`. Folders must be empty.
+const char* delete_marked(const char* dir, const selection::Marks& marks, std::size_t count) {
+    std::size_t deleted = 0, kept = 0;
+    for (std::size_t i = count; i-- > 0;) {        // last first, so the rows above keep their numbers
+        if (!marks.get(i)) continue;
+        FS::DirectoryEntry entry{};
+        char path[48];
+        if (!FS::directory_entry(dir, i, entry) || !append_path(path, sizeof(path), dir, entry.name)) continue;
+        if (delete_entry(entry, path)[0] == 'E') ++deleted;   // "ENTRY DELETED"
+        else ++kept;
+    }
+    if (deleted == 0) return "!NOTHING DELETED (SYSTEM ITEMS OR FOLDERS THAT ARE NOT EMPTY)";
+    return count_message(deleted, deleted == 1 ? " ITEM DELETED" : " ITEMS DELETED",
+                         kept ? " - SOME KEPT (NOT EMPTY OR SYSTEM)" : "");
+}
+
 char g_files_start[48] = "/";   // folder Files opens in (the desktop sets it)
 
 void draw_file_manager() {
@@ -1602,6 +1775,12 @@ void draw_file_manager() {
     bool previewing = false;
     bool preview_readable = false;
     const char* status_message = nullptr;
+    selection::Marks marks;            // rows selected by dragging or Ctrl+click
+    char marks_dir[48] = {};           // the folder the marks belong to
+    bool dragging = false;             // the left button is held after pressing on a row
+    bool drag_moved = false;
+    bool pending_open = false;         // pressed the selected row: opens on release unless dragged
+    std::size_t drag_anchor = 0;
     char current_directory[48] = "/";
     for (std::size_t i = 0; i < sizeof(current_directory); ++i) current_directory[i] = g_files_start[i];
     for (std::size_t i = 0; i < sizeof(g_files_start); ++i) g_files_start[i] = i == 0 ? '/' : '\0';
@@ -1619,6 +1798,18 @@ void draw_file_manager() {
         else if (selected >= count) selected = count - 1;
         if (selected < first_visible) first_visible = selected;
         if (selected >= first_visible + 8) first_visible = selected - 7;
+        {   // a different folder: forget the selection
+            bool same = true;
+            for (std::size_t i = 0; i < sizeof(marks_dir); ++i) {
+                if (marks_dir[i] != current_directory[i]) same = false;
+                if (current_directory[i] == '\0') break;
+            }
+            if (!same) {
+                marks.clear();
+                for (std::size_t i = 0; i < sizeof(marks_dir); ++i) marks_dir[i] = current_directory[i];
+            }
+        }
+        const std::size_t marked_total = marks.total(count);
 
         AppFrame frame = draw_frame("FILES", previewing
             ? "BACK OR ESC RETURNS TO THE LIST" : current_directory);
@@ -1637,7 +1828,13 @@ void draw_file_manager() {
         }
         if (!previewing) {
             surface::draw_text(frame.x + 48, frame.y + 132,
-                               "CLICK A ROW, THEN OPEN  (KEYS: ARROWS ENTER D ESC)", MUTED, 1);
+                               "DRAG OR CTRL+CLICK TO SELECT MANY   CTRL+A ALL", MUTED, 1);
+            if (marked_total > 1) {
+                char label_text[24];
+                const char* label = count_message(marked_total, " SELECTED", "", label_text, sizeof(label_text));
+                surface::draw_text(frame.x + frame.width - 48 - text_length(label) * 6, frame.y + 132,
+                                   label, TEAL, 1);
+            }
             if (status_message != nullptr) {
                 // A leading '!' marks an error: shown in red, without the '!'.
                 const bool error = status_message[0] == '!' || status_message[0] == 'S';
@@ -1684,12 +1881,13 @@ void draw_file_manager() {
                 if (!FS::directory_entry(current_directory, entry_index, entry)) continue;
                 const std::size_t row_y = frame.y + 158 + row * 32;
                 fx::add(frame.x + 40, row_y - 4, frame.width - (count > 8 ? 108 : 80), 26);
-                if (entry_index == selected) {
+                const bool highlighted = entry_index == selected || marks.get(entry_index);
+                if (highlighted) {
                     surface::fill_pixel_rect(frame.x + 40, row_y - 4,
                                              frame.width - (count > 8 ? 108 : 80), 26, {217, 238, 234});
                 }
                 surface::draw_text(frame.x + 54, row_y, entry.name,
-                                   entry_index == selected ? INK : MUTED, 1);
+                                   highlighted ? INK : MUTED, 1);
                 surface::draw_text(frame.x + frame.width - (count > 8 ? 164 : 136), row_y,
                                    entry.is_directory ? "FOLDER" : "FILE",
                                    entry.is_directory ? TEAL : MUTED, 1);
@@ -1704,6 +1902,29 @@ void draw_file_manager() {
         std::uint8_t scancode = 0;
         std::optional<char> character;
         while (true) {
+            if (dragging) {
+                // The button is held after pressing on a row: dragging over rows selects them.
+                (void)input::try_read_scancode();          // keeps the pointer moving
+                if (!pointer::left_down) {
+                    dragging = false;
+                    if (pending_open && !drag_moved) character = '\n';
+                    pending_open = false;
+                    scancode = 0;
+                    break;
+                }
+                const std::size_t rows_shown = count - first_visible < 8 ? count - first_visible : 8;
+                const std::size_t over = first_visible +
+                    selection::row_at(pointer::cursor_y, static_cast<int>(frame.y + 154), 32, rows_shown);
+                if (over != selected) {
+                    drag_moved = true;
+                    pending_open = false;
+                    selected = over;
+                    marks.set_range(drag_anchor, over);
+                    scancode = 0;
+                    break;
+                }
+                continue;
+            }
             scancode = input::read_scancode();
             if (scancode == input::SC_MOUSE_CLICK || scancode == input::SC_MOUSE_RIGHT ||
                 scancode == 0x01 ||
@@ -1740,6 +1961,7 @@ void draw_file_manager() {
                 const std::size_t row_y = frame.y + 158 + row * 32;
                 if (!in_rect(cx, cy, frame.x + 40, row_y - 4, frame.width - (count > 8 ? 108 : 80), 28)) continue;
                 selected = first_visible + row;
+                if (!marks.get(selected)) marks.set_range(selected, selected);   // keep a selection that includes it
                 on_row = true;
                 break;
             }
@@ -1747,7 +1969,11 @@ void draw_file_manager() {
                 labels[menu_count] = label;
                 actions[menu_count++] = action;
             };
-            if (on_row) {
+            if (on_row && marks.total(count) > 1) {
+                add_item("COPY", FA_COPY);
+                add_item("DELETE", FA_DELETE);
+                if (clipboard::has_contents()) add_item("PASTE", FA_PASTE);
+            } else if (on_row) {
                 add_item("OPEN", FA_OPEN);
                 add_item("COPY", FA_COPY);
                 add_item("RENAME", FA_RENAME);
@@ -1771,6 +1997,8 @@ void draw_file_manager() {
                 append_path(entry_path, sizeof(entry_path), current_directory, entry.name);
             if (action == FA_OPEN) character = '\n';
             else if (action == FA_DELETE) character = 'd';
+            else if (action == FA_COPY && marks.total(count) > 1)
+                status_message = copy_marked(current_directory, marks, count);
             else status_message = run_file_action(action, current_directory,
                                                   have_entry ? &entry : nullptr, entry_path);
             if (!character) continue;
@@ -1805,14 +2033,36 @@ void draw_file_manager() {
                 for (std::size_t row = 0; row < shown; ++row) {
                     const std::size_t row_y = frame.y + 158 + row * 32;
                     if (in_rect(cx, cy, frame.x + 40, row_y - 4, frame.width - (count > 8 ? 108 : 80), 28)) {
-                        if (first_visible + row == selected) character = '\n';
-                        else selected = first_visible + row;
+                        const std::size_t clicked = first_visible + row;
+                        if (input::ctrl_held()) {
+                            // Ctrl+click adds or removes one row.
+                            if (marks.total(count) == 0) marks.set(selected, true);
+                            marks.toggle(clicked);
+                            selected = clicked;
+                        } else {
+                            // A press selects the row and starts a drag. Pressing the
+                            // selected row opens it when the button comes up.
+                            pending_open = clicked == selected && marks.total(count) <= 1;
+                            marks.set_range(clicked, clicked);
+                            selected = clicked;
+                            drag_anchor = clicked;
+                            drag_moved = false;
+                            dragging = true;
+                        }
                         break;
                     }
                 }
             }
         }
         if (!character) continue;
+        if (*character == input::KEY_SELECT_ALL) {
+            if (!previewing) marks.select_all(count);
+            continue;
+        }
+        if (*character == input::KEY_COPY && !previewing && marks.total(count) > 1) {
+            status_message = copy_marked(current_directory, marks, count);
+            continue;
+        }
         if (*character == input::KEY_COPY || *character == input::KEY_PASTE) {
             // Ctrl+C copies the selected file or folder; Ctrl+V pastes into this folder.
             FS::DirectoryEntry entry{};
@@ -1836,6 +2086,11 @@ void draw_file_manager() {
             }
             continue;
         }
+        if (*character == 'd' && count > 0 && marks.total(count) > 1) {
+            status_message = delete_marked(current_directory, marks, count);
+            marks.clear();
+            continue;
+        }
         if (*character == 'd' && count > 0) {
             FS::DirectoryEntry entry{};
             if (!FS::directory_entry(current_directory, selected, entry)) continue;
@@ -1854,8 +2109,10 @@ void draw_file_manager() {
             continue;
         }
         if (*character == 'j' || *character == 's') {
+            marks.clear();
             if (count > 0 && selected + 1 < count) ++selected;
         } else if (*character == 'k' || *character == 'w') {
+            marks.clear();
             if (selected > 0) --selected;
         } else if (*character == '\n' && count > 0) {
             FS::DirectoryEntry entry{};

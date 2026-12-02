@@ -92,6 +92,7 @@ std::optional<char> scancode_to_ascii(std::uint8_t code) {
             if (lower == 'c') return KEY_COPY;
             if (lower == 'v') return KEY_PASTE;
             if (lower == 'x') return KEY_CUT;
+            if (lower == 'a') return KEY_SELECT_ALL;
             return std::nullopt;
         }
     }

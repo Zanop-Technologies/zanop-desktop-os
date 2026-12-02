@@ -44,6 +44,7 @@ int last_click_y();
 constexpr char KEY_COPY = 3;
 constexpr char KEY_PASTE = 22;
 constexpr char KEY_CUT = 24;
+constexpr char KEY_SELECT_ALL = 1;   // Ctrl+A
 bool ctrl_held();
 
 std::uint8_t read_scancode();                    // blocks until a key event or a click

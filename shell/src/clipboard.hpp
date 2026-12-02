@@ -11,6 +11,7 @@ namespace clipboard {
 
 constexpr std::size_t TEXT_CAPACITY = 256;   // same as a note
 constexpr std::size_t PATH_CAPACITY = 48;    // same as the file system's paths
+constexpr std::size_t MAX_ENTRIES = 16;      // files and folders copied at once
 
 enum class Kind { Empty, Text, Entry };
 
@@ -18,8 +19,12 @@ struct Contents {
     Kind kind = Kind::Empty;
     char text[TEXT_CAPACITY] = {};
     std::size_t text_length = 0;
-    char path[PATH_CAPACITY] = {};   // a file or folder, when kind == Entry
-    bool is_directory = false;
+    char path[PATH_CAPACITY] = {};   // the first file or folder, when kind == Entry
+    bool is_directory = false;       // ... and whether it is a folder
+    // Everything copied (kind == Entry); path/is_directory repeat the first one.
+    std::size_t entry_count = 0;
+    char paths[MAX_ENTRIES][PATH_CAPACITY] = {};
+    bool directories[MAX_ENTRIES] = {};
 };
 
 inline Contents current;
@@ -47,15 +52,34 @@ inline bool set_text(const char* text, std::size_t count) {
     return true;
 }
 
+// Starts a copy of several files and folders: call add_entry() for each one.
+inline void begin_entries() {
+    current = Contents{};
+    current.kind = Kind::Entry;
+}
+
+// Adds one file or folder to the copy begun with begin_entries(). Returns false
+// (and adds nothing) if the path is unusable or MAX_ENTRIES are already there.
+inline bool add_entry(const char* path, bool is_directory) {
+    const std::size_t n = length(path);
+    if (current.kind != Kind::Entry || n == 0 || n >= PATH_CAPACITY ||
+        current.entry_count >= MAX_ENTRIES) return false;
+    char* slot = current.paths[current.entry_count];
+    for (std::size_t i = 0; i <= n; ++i) slot[i] = path[i];
+    current.directories[current.entry_count] = is_directory;
+    if (current.entry_count == 0) {
+        for (std::size_t i = 0; i <= n; ++i) current.path[i] = path[i];
+        current.is_directory = is_directory;
+    }
+    ++current.entry_count;
+    return true;
+}
+
 inline bool set_entry(const char* path, bool is_directory) {
     const std::size_t n = length(path);
     if (n == 0 || n >= PATH_CAPACITY) return false;
-    Contents next;
-    next.kind = Kind::Entry;
-    for (std::size_t i = 0; i <= n; ++i) next.path[i] = path[i];
-    next.is_directory = is_directory;
-    current = next;
-    return true;
+    begin_entries();
+    return add_entry(path, is_directory);
 }
 
 // The last component of a path ("/home/a.txt" -> "a.txt").
