@@ -9,6 +9,7 @@
 //
 // Header-only on purpose: the kernel's Makefile lists source files explicitly.
 #include "../../compositor/src/surface.hpp"
+#include "hit_regions.hpp"
 
 namespace desktop_shell {
 namespace fx {
@@ -53,28 +54,7 @@ inline void delay_ms(unsigned ms) {
     while (rdtsc() < until) __asm__ volatile("pause");
 }
 
-// -- clickable rectangles ---------------------------------------------------
-struct Rect { std::size_t x, y, w, h; };
-constexpr std::size_t MAX_HOT = 96;
-inline Rect hot[MAX_HOT];
-inline std::size_t hot_count = 0;
-
-// Called whenever a screen starts a fresh frame.
-inline void clear() { hot_count = 0; }
-
-inline void add(std::size_t x, std::size_t y, std::size_t w, std::size_t h) {
-    if (hot_count < MAX_HOT) hot[hot_count++] = {x, y, w, h};
-}
-
-// Topmost (last registered) rectangle containing the point, or -1.
-inline int hot_at(int px, int py) {
-    for (std::size_t i = hot_count; i-- > 0;) {
-        const Rect& r = hot[i];
-        if (px >= static_cast<int>(r.x) && px < static_cast<int>(r.x + r.w) &&
-            py >= static_cast<int>(r.y) && py < static_cast<int>(r.y + r.h)) return static_cast<int>(i);
-    }
-    return -1;
-}
+// Clickable and text regions are maintained in hit_regions.hpp.
 
 // -- painting ---------------------------------------------------------------
 constexpr std::size_t SAVE_PIXELS = 32768;
@@ -105,7 +85,7 @@ inline std::uint32_t mix(std::uint32_t pixel, int amount) {
 inline void paint(int index, int amount_level, bool pressed) {
     if (index < 0 || static_cast<std::size_t>(index) >= hot_count || !surface::graphics_available()) return;
     const Rect r = hot[index];
-    if (r.w == 0 || r.h == 0 || r.w * r.h > SAVE_PIXELS) return;
+    if (r.text || r.w == 0 || r.h == 0 || r.w * r.h > SAVE_PIXELS) return;
     if (r.x + r.w > surface::pixel_width() || r.y + r.h > surface::pixel_height()) return;
     for (std::size_t row = 0; row < r.h; ++row)
         for (std::size_t col = 0; col < r.w; ++col)

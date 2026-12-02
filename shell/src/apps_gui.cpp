@@ -423,6 +423,8 @@ void draw_notes() {
     bool saved = false;
     while (true) {
         AppFrame frame = draw_frame("NOTES", "TYPE A NOTE - SAVE OR ESC WRITES NOTE.TXT");
+        if (!saved && frame.width > 56 && frame.height > 164)
+            fx::add_text(frame.x + 28, frame.y + 112, frame.width - 56, frame.height - 164);
         surface::fill_pixel_rect(frame.x + 28, frame.y + 112, frame.width - 56,
                                  frame.height - 164, {250, 249, 239});
 
@@ -1327,6 +1329,9 @@ void term_draw(const AppFrame& frame, const char* input_text,
             y += 16;
         }
     }
+    // The prompt moves as output grows; replace its old hit region.
+    fx::clear();
+    if (frame.width >= 46) fx::add(frame.x + frame.width - 46, frame.y + 8, 40, 40);
     const auto prompt_len = text_length(prompt);
     const auto input_len = text_length(input_text);
     if (prompt_len < columns) {
@@ -1334,6 +1339,7 @@ void term_draw(const AppFrame& frame, const char* input_text,
         const auto room = columns - prompt_len;
         const auto offset = input_len >= room ? input_len - room + 1 : 0;
         const auto x = frame.x + 24 + prompt_len * surface::text_advance(1);
+        fx::add_text(x, y, room * surface::text_advance(1), 16);
         surface::draw_text(x, y, input_text + offset, foreground, 1, font);
         surface::draw_text(x + (input_len - offset) * surface::text_advance(1),
                            y, "_", foreground, 1, font);

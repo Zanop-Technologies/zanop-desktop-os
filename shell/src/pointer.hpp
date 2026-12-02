@@ -68,7 +68,9 @@ inline void overlay() {
         for (std::size_t column = 0; column < WIDTH; ++column)
             underlay[row * WIDTH + column] = surface::read_pixel_raw(x + column, y + row);
     const Shape active = shape == Shape::automatic
-        ? (fx::cur >= 0 ? Shape::hand : Shape::arrow) : shape;
+        ? (fx::text_at(cursor_x, cursor_y) ? Shape::text
+           : fx::hot_at(cursor_x, cursor_y) >= 0 ? Shape::hand : Shape::arrow)
+        : shape;
     const auto rows = glyph(active);
     for (std::size_t row = 0; row < HEIGHT; ++row) {
         for (std::size_t col = 0; col < WIDTH && rows[row][col]; ++col) {
