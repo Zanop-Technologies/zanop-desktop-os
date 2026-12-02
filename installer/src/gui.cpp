@@ -3,6 +3,7 @@
 #include "../../input/src/input.hpp"
 #include "../../../zanop-kernel/src/drivers/ata.hpp"
 #include "../../../zanop-kernel/src/fs/fs.hpp"
+#include "../../../zanop-kernel/src/auth/auth.hpp"
 
 namespace installer {
 namespace {
@@ -534,6 +535,17 @@ void format_selected_target() {
     draw_progress(surface::pixel_width(), surface::pixel_height(), 20);
     if (!target_is_large_enough() || !FS::format(target_device)) {
         blocked_reason = "FILESYSTEM FORMAT FAILED";
+        page = Page::Blocked;
+        draw_page();
+        return;
+    }
+
+    // First-run account setup happens before any writable volume exists
+    // (the live ISO), so those accounts only live in RAM until now. Write
+    // them to the freshly formatted target so the credentials survive the
+    // reboot instead of showing "storage error" or demanding setup again.
+    if (!auth::persist_accounts()) {
+        blocked_reason = "ACCOUNT STORAGE WRITE FAILED";
         page = Page::Blocked;
         draw_page();
         return;
