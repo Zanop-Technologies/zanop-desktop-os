@@ -399,12 +399,19 @@ void calc_paste(char* expression, std::size_t capacity) {
     expression[length] = '\0';
 }
 
+// Removes the selected part of the calculator's expression.
+void erase_selection(char* expression, selection::Range& sel) {
+    selection::erase(expression, text_length(expression), sel);
+}
+
 void draw_calculator() {
     char expression[32];
     char result[32];
     clear_text(expression, sizeof(expression));
     clear_text(result, sizeof(result));
     bool has_result = false;
+    selection::Range sel;                    // part of the expression picked by dragging
+    bool dragging = false;
     const char* keys[] = {"7", "8", "9", "/", "4", "5", "6", "*",
                           "1", "2", "3", "-", "0", "", "=", "+"};
     while (true) {
@@ -417,6 +424,14 @@ void draw_calculator() {
             ? (frame.width - 100) / surface::text_advance(1) : 1;
         const std::size_t length = text_length(expression);
         const std::size_t offset = length > columns ? length - columns : 0;
+        sel.clamp(length);
+        if (!sel.empty()) {
+            const std::size_t adv = surface::text_advance(1);
+            const std::size_t lo = sel.lo() > offset ? sel.lo() - offset : 0;
+            const std::size_t hi = sel.hi() > offset ? sel.hi() - offset : 0;
+            if (hi > lo) surface::fill_pixel_rect(frame.x + 50 + lo * adv, frame.y + 119,
+                                                  (hi - lo) * adv, 17, {170, 214, 210});
+        }
         surface::draw_text(frame.x + 50, frame.y + 122,
                            expression[0] ? expression + offset : "0", INK, 1);
         if (has_result) {
@@ -438,15 +453,43 @@ void draw_calculator() {
         }
 
         present_frame(frame);
-        std::uint8_t code = read_press();
+        auto index_at_pointer = [&]() -> std::size_t {
+            const std::size_t adv = surface::text_advance(1);
+            const int rel = pointer::cursor_x - static_cast<int>(frame.x + 50);
+            std::size_t at = rel <= 0 ? 0 : (static_cast<std::size_t>(rel) + adv / 2) / adv;
+            at += offset;
+            return at > length ? length : at;
+        };
+        std::uint8_t code = 0;
+        while (true) {
+            if (dragging) {
+                (void)input::try_read_scancode();
+                if (!pointer::left_down) { dragging = false; break; }
+                const std::size_t at = index_at_pointer();
+                if (at != sel.caret) { sel.extend(at); break; }
+                continue;
+            }
+            code = read_press();
+            break;
+        }
+        if (code == 0) continue;
         if (code == 0x01 || is_close_click(frame, code)) return;
+        if (code == input::SC_MOUSE_CLICK &&
+            in_rect(input::last_click_x(), input::last_click_y(), frame.x + 32, frame.y + 112,
+                    frame.width - 64, 28)) {
+            // Press on the typed numbers: dragging selects part of them.
+            sel.start(index_at_pointer());
+            dragging = true;
+            continue;
+        }
         if (code == input::SC_MOUSE_RIGHT) {
             // Right-click: copy what is typed or the answer, paste numbers and
             // signs, or clear. Only 0-9 + - * / are kept when pasting.
-            enum { C_EXPR, C_RESULT, C_PASTE, C_CLEAR };
-            const char* labels[4];
-            int actions[4];
+            enum { C_SEL, C_EXPR, C_RESULT, C_PASTE, C_CLEAR };
+            const char* labels[5];
+            int actions[5];
             std::size_t n = 0;
+            if (!sel.empty()) { labels[n] = "COPY SELECTION"; actions[n++] = C_SEL; }
             if (expression[0]) { labels[n] = "COPY EXPRESSION"; actions[n++] = C_EXPR; }
             if (has_result && result[0] != 'E') { labels[n] = "COPY RESULT"; actions[n++] = C_RESULT; }
             if (clipboard::has_contents()) { labels[n] = "PASTE"; actions[n++] = C_PASTE; }
@@ -454,12 +497,15 @@ void draw_calculator() {
             if (n == 0) continue;
             const int choice = context_menu(input::last_click_x(), input::last_click_y(), labels, n);
             if (choice < 0) continue;
-            if (actions[choice] == C_EXPR) clipboard::set_text(expression, text_length(expression));
+            if (actions[choice] == C_SEL) clipboard::set_text(expression + sel.lo(), sel.length());
+            else if (actions[choice] == C_EXPR) clipboard::set_text(expression, text_length(expression));
             else if (actions[choice] == C_RESULT) clipboard::set_text(result, text_length(result));
             else if (actions[choice] == C_CLEAR) {
                 clear_text(expression, sizeof(expression));
+                sel.clear();
                 has_result = false;
             } else {
+                if (!sel.empty()) erase_selection(expression, sel);
                 calc_paste(expression, sizeof(expression));
                 has_result = false;
             }
@@ -491,21 +537,28 @@ void draw_calculator() {
         if (!character) continue;
         if (*character == input::KEY_COPY || *character == input::KEY_CUT) {
             // Ctrl+C copies the answer (or what is typed); Ctrl+X cuts what is typed.
-            if (*character == input::KEY_COPY && has_result && result[0] != 'E')
+            if (!sel.empty()) clipboard::set_text(expression + sel.lo(), sel.length());
+            else if (*character == input::KEY_COPY && has_result && result[0] != 'E')
                 clipboard::set_text(result, text_length(result));
             else if (expression[0]) clipboard::set_text(expression, text_length(expression));
-            if (*character == input::KEY_CUT && expression[0]) {
+            if (*character == input::KEY_CUT && !sel.empty()) {
+                erase_selection(expression, sel);
+                has_result = false;
+            } else if (*character == input::KEY_CUT && expression[0]) {
                 clear_text(expression, sizeof(expression));
                 has_result = false;
             }
             continue;
         }
+        if (*character == input::KEY_SELECT_ALL) { sel.select_all(text_length(expression)); continue; }
         if (*character == input::KEY_PASTE) {
+            if (!sel.empty()) erase_selection(expression, sel);
             calc_paste(expression, sizeof(expression));
             has_result = false;
             continue;
         }
         if (*character == '\n') {
+            sel.clear();
             has_result = evaluate(expression, result, sizeof(result));
             if (!has_result) {
                 const char* error = "ERROR";
@@ -515,14 +568,18 @@ void draw_calculator() {
             }
         } else if (*character == '\b') {
             const std::size_t length = text_length(expression);
-            if (length > 0) expression[length - 1] = '\0';
+            if (!sel.empty()) erase_selection(expression, sel);
+            else if (length > 0) expression[length - 1] = '\0';
             has_result = false;
         } else if (((*character >= '0' && *character <= '9') ||
                     *character == '+' || *character == '-' || *character == '*' ||
-                    *character == '/') && text_length(expression) < sizeof(expression) - 1) {
+                    *character == '/') && text_length(expression) - sel.length() < sizeof(expression) - 1) {
+            // Typing over a selection replaces it where it was.
+            std::size_t at = text_length(expression);
+            if (!sel.empty()) { at = sel.lo(); erase_selection(expression, sel); }
             const std::size_t length = text_length(expression);
-            expression[length] = *character;
-            expression[length + 1] = '\0';
+            for (std::size_t i = length + 1; i > at; --i) expression[i] = expression[i - 1];
+            expression[at] = *character;
             has_result = false;
         }
     }
@@ -2731,6 +2788,18 @@ std::size_t term_rows_shown = 0; // history rows that fit above the prompt
 constexpr std::size_t TERM_BAR_W = 12;
 std::size_t term_view_skip = 0;     // wrapped rows above the first one showing
 std::size_t term_view_columns = 1;  // characters per row at the last draw
+// Text selected by dragging: from (row, column) A to B, rows counted from the
+// top of the history as wrapped on screen.
+bool term_sel_on = false;
+std::size_t term_sel_ar = 0, term_sel_ac = 0, term_sel_br = 0, term_sel_bc = 0;
+// The selection with its start before its end; false when nothing is selected.
+bool term_sel_span(std::size_t& r0, std::size_t& c0, std::size_t& r1, std::size_t& c1) {
+    if (!term_sel_on) return false;
+    const bool a_first = term_sel_ar < term_sel_br || (term_sel_ar == term_sel_br && term_sel_ac <= term_sel_bc);
+    r0 = a_first ? term_sel_ar : term_sel_br;  c0 = a_first ? term_sel_ac : term_sel_bc;
+    r1 = a_first ? term_sel_br : term_sel_ar;  c1 = a_first ? term_sel_bc : term_sel_ac;
+    return r0 != r1 || c0 != c1;
+}
 
 void term_push_line(const char* text) {
     // A command's output can contain embedded newlines (e.g. cat of a file
@@ -2755,6 +2824,7 @@ void term_clear() {
         for (std::size_t c = 0; c < TERM_COLS; ++c) term_lines[r][c] = '\0';
     term_head = 0;
     term_used = 0;
+    term_sel_on = false;
 }
 // The output line shown on wrapped screen row `visual_row` (counted from the
 // top of the history), or nullptr past the end.
@@ -2768,6 +2838,29 @@ const char* term_line_at(std::size_t visual_row) {
         seen += rows_here;
     }
     return nullptr;
+}
+
+// Copies the dragged-over text (rows joined with new lines).
+bool term_copy_selection() {
+    std::size_t r0, c0, r1, c1;
+    if (!term_sel_span(r0, c0, r1, c1)) return false;
+    char buffer[clipboard::TEXT_CAPACITY];
+    std::size_t n = 0, vr = 0;
+    for (std::size_t r = 0; r < term_used; ++r) {
+        const auto row = (term_head + TERM_LINES - term_used + r) % TERM_LINES;
+        const auto len = text_length(term_lines[row]);
+        for (std::size_t offset = 0; offset < len || offset == 0; offset += term_view_columns, ++vr) {
+            if (vr < r0 || vr > r1) continue;
+            const std::size_t seg = len - offset < term_view_columns ? len - offset : term_view_columns;
+            std::size_t from = vr == r0 ? c0 : 0;
+            std::size_t to = vr == r1 ? c1 : seg;
+            if (to > seg) to = seg;
+            if (vr > r0 && n + 1 < sizeof(buffer)) buffer[n++] = '\n';
+            for (std::size_t i = from; i < to && n + 1 < sizeof(buffer); ++i) buffer[n++] = term_lines[row][offset + i];
+        }
+    }
+    buffer[n] = '\0';
+    return n > 0 && clipboard::set_text(buffer, n);
 }
 
 // Copies the most recent output (as many whole lines as fit the clipboard).
@@ -2838,6 +2931,20 @@ void term_draw(const AppFrame& frame, const char* input_text,
             char line[TERM_COLS] = {};
             for (std::size_t i = 0; i < columns && offset + i < len; ++i)
                 line[i] = term_lines[row][offset + i];
+            {
+                // Selected characters get a highlight behind them.
+                std::size_t r0, c0, r1, c1;
+                const std::size_t vr = seen - 1;
+                if (term_sel_span(r0, c0, r1, c1) && vr >= r0 && vr <= r1) {
+                    const std::size_t seg = len - offset < columns ? len - offset : columns;
+                    std::size_t from = vr == r0 ? c0 : 0;
+                    std::size_t to = vr == r1 ? c1 : seg;
+                    if (to > seg) to = seg;
+                    if (from < to)
+                        surface::fill_pixel_rect(frame.x + 24 + from * surface::text_advance(1), y,
+                                                 (to - from) * surface::text_advance(1), 16, {52, 84, 132});
+                }
+            }
             surface::draw_text(frame.x + 24, y, line, foreground, 1, font);
             y += 16;
         }
@@ -2916,13 +3023,55 @@ void draw_terminal() {
                     static_cast<std::size_t>(cy) - (frame.y + 76));
                 term_back = term_max_back - (skip > term_max_back ? term_max_back : skip);
                 term_draw(frame, input_text, prompt);
+            } else if (cx >= static_cast<int>(frame.x + 8) && cx < static_cast<int>(bar_x) &&
+                       cy >= static_cast<int>(frame.y + 76) &&
+                       cy < static_cast<int>(frame.y + 76 + term_rows_shown * 16)) {
+                // Press in the output: dragging selects text.
+                const std::size_t adv = surface::text_advance(1);
+                auto pointer_row = [&]() {
+                    const int rel = pointer::cursor_y - static_cast<int>(frame.y + 76);
+                    std::size_t r = rel <= 0 ? 0 : static_cast<std::size_t>(rel) / 16;
+                    if (r + 1 > term_rows_shown) r = term_rows_shown ? term_rows_shown - 1 : 0;
+                    return term_view_skip + r;
+                };
+                auto pointer_col = [&]() {
+                    const int rel = pointer::cursor_x - static_cast<int>(frame.x + 24);
+                    std::size_t c = rel <= 0 ? 0 : (static_cast<std::size_t>(rel) + adv / 2) / adv;
+                    return c > term_view_columns ? term_view_columns : c;
+                };
+                term_sel_ar = term_sel_br = pointer_row();
+                term_sel_ac = term_sel_bc = pointer_col();
+                term_sel_on = true;
+                unsigned tick = 0;
+                while (pointer::left_down) {
+                    (void)input::try_read_scancode();
+                    const int top = static_cast<int>(frame.y + 76);
+                    const int bottom = top + static_cast<int>(term_rows_shown * 16);
+                    if (pointer::cursor_y < top && term_back < term_max_back && ++tick % 30000 == 0) {
+                        ++term_back; term_draw(frame, input_text, prompt); continue;
+                    }
+                    if (pointer::cursor_y > bottom && term_back > 0 && ++tick % 30000 == 0) {
+                        --term_back; term_draw(frame, input_text, prompt); continue;
+                    }
+                    const std::size_t r = pointer_row(), c = pointer_col();
+                    if (r != term_sel_br || c != term_sel_bc) {
+                        term_sel_br = r; term_sel_bc = c;
+                        term_draw(frame, input_text, prompt);
+                    }
+                }
+                std::size_t r0, c0, r1, c1;
+                if (!term_sel_span(r0, c0, r1, c1)) term_sel_on = false;
+                term_draw(frame, input_text, prompt);
+            } else if (term_sel_on) {
+                term_sel_on = false;
+                term_draw(frame, input_text, prompt);
             }
             continue;
         }
         if (scancode == input::SC_MOUSE_RIGHT) {
             // Right-click: copy the line under the pointer, the latest output or
             // the command being typed; paste into the command line; clear.
-            enum { T_LINE, T_OUTPUT, T_INPUT, T_PASTE, T_CLEAR };
+            enum { T_SEL, T_LINE, T_OUTPUT, T_INPUT, T_PASTE, T_CLEAR };
             const int cx = input::last_click_x();
             const int cy = input::last_click_y();
             const char* line = nullptr;
@@ -2930,9 +3079,10 @@ void draw_terminal() {
                 (static_cast<std::size_t>(cy) - (frame.y + 76)) / 16 < term_rows_shown) {
                 line = term_line_at(term_view_skip + (static_cast<std::size_t>(cy) - (frame.y + 76)) / 16);
             }
-            const char* labels[5];
-            int actions[5];
+            const char* labels[6];
+            int actions[6];
             std::size_t n = 0;
+            { std::size_t a, b, c, d; if (term_sel_span(a, b, c, d)) { labels[n] = "COPY SELECTION"; actions[n++] = T_SEL; } }
             if (line && line[0]) { labels[n] = "COPY LINE"; actions[n++] = T_LINE; }
             if (term_used > 0) { labels[n] = "COPY OUTPUT"; actions[n++] = T_OUTPUT; }
             if (input_len > 0) { labels[n] = "COPY COMMAND"; actions[n++] = T_INPUT; }
@@ -2940,13 +3090,15 @@ void draw_terminal() {
             labels[n] = "CLEAR SCREEN"; actions[n++] = T_CLEAR;
             const int choice = context_menu(cx, cy, labels, n);
             if (choice >= 0) {
-                if (actions[choice] == T_LINE) clipboard::set_text(line, text_length(line));
+                if (actions[choice] == T_SEL) term_copy_selection();
+                else if (actions[choice] == T_LINE) clipboard::set_text(line, text_length(line));
                 else if (actions[choice] == T_OUTPUT) term_copy_output();
                 else if (actions[choice] == T_INPUT) clipboard::set_text(input_text, input_len);
                 else if (actions[choice] == T_CLEAR) { term_clear(); term_back = 0; }
                 else {
                     // Text is typed in as it is (new lines become spaces); a copied
                     // file or folder pastes its path.
+                    term_sel_on = false;
                     term_paste_into(input_text, input_len, sizeof(input_text));
                     term_back = 0;
                 }
@@ -2966,6 +3118,13 @@ void draw_terminal() {
         if (*character == input::KEY_COPY || *character == input::KEY_CUT || *character == input::KEY_PASTE) {
             // Ctrl+C copies the command being typed (or the latest output when
             // there is none); Ctrl+X cuts the command; Ctrl+V pastes into it.
+            std::size_t sa, sb, sc, sd;
+            if (*character != input::KEY_PASTE && term_sel_span(sa, sb, sc, sd)) {
+                term_copy_selection();          // a selection is what gets copied
+                term_draw(frame, input_text, prompt);
+                continue;
+            }
+            term_sel_on = false;
             if (*character == input::KEY_PASTE) term_paste_into(input_text, input_len, sizeof(input_text));
             else {
                 if (input_len > 0) clipboard::set_text(input_text, input_len);
@@ -2976,6 +3135,14 @@ void draw_terminal() {
             term_draw(frame, input_text, prompt);
             continue;
         }
+        if (*character == input::KEY_SELECT_ALL) {
+            term_sel_ar = 0; term_sel_ac = 0;
+            term_sel_br = term_rows_total ? term_rows_total - 1 : 0; term_sel_bc = term_view_columns;
+            term_sel_on = true;
+            term_draw(frame, input_text, prompt);
+            continue;
+        }
+        if (term_sel_on) term_sel_on = false;
         if (term_back != 0) {            // any typing jumps back to the bottom
             term_back = 0;
             term_draw(frame, input_text, prompt);
