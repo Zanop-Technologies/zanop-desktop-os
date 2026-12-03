@@ -1,5 +1,6 @@
 #include "apps_gui.hpp"
 #include "clock_offset.hpp"
+#include "timezones.hpp"
 #include "desktop.hpp"
 #include "taskbar.hpp"
 #include "legacy_shell.hpp"
@@ -300,18 +301,27 @@ void save_clock_offset() {
     clock_config_status = saved ? "OFFSET SAVED" : "SESSION ONLY (SAVE FAILED)";
 }
 
+bool pick_timezone();   // defined with the list helpers below
+
 void draw_clock() {
     load_clock_offset();
     constexpr Color ORANGE{246, 166, 105};
     // Chrome is static, so paint it once. The poll loop below runs hundreds of
     // times a second; rebuilding the whole window every one of those is what
     // made the clock feel slow and stuttery.
-    AppFrame frame = draw_frame("CLOCK", "RTC TIME WITH CONFIGURABLE UTC OFFSET");
-    surface::fill_pixel_rect(frame.x + 80, frame.y + 350, frame.width - 160, 2,
-                             {207, 220, 223});
-    surface::draw_text(frame.x + 90, frame.y + 370,
-                       "USE + / - TO CHANGE OFFSET BY 15 MINUTES", INK, 1);
-    surface::present();
+    AppFrame frame = draw_frame("CLOCK", "HARDWARE CLOCK READ AS UTC, PLUS YOUR TIME ZONE");
+    auto draw_chrome = [&]() {
+        frame = draw_frame("CLOCK", "HARDWARE CLOCK READ AS UTC, PLUS YOUR TIME ZONE");
+        surface::fill_pixel_rect(frame.x + 80, frame.y + 350, frame.width - 160, 2,
+                                 {207, 220, 223});
+        draw_button(frame.x + frame.width - 32 - 120, frame.y + 276, 120, "TIME ZONE");
+        surface::draw_text(frame.x + 90, frame.y + 366,
+                           "Z OR CLICK TIME ZONE TO PICK A ZONE", INK, 1);
+        surface::draw_text(frame.x + 90, frame.y + 384,
+                           "USE + / - TO FINE TUNE BY 15 MINUTES", INK, 1);
+        surface::present();
+    };
+    draw_chrome();
     std::uint8_t previous_second = 0xFF;
     while (true) {
         const int rtc_hour = bcd_to_binary(read_rtc(0x04));
@@ -330,14 +340,14 @@ void draw_clock() {
                                      frame.width - 64, 92, PANEL);
             surface::draw_text(frame.x + 32, frame.y + 190, time, ORANGE, 12);
             const int magnitude = clock_offset_minutes < 0 ? -clock_offset_minutes : clock_offset_minutes;
-            char offset[] = "UTC+00:00";
-            offset[3] = clock_offset_minutes < 0 ? '-' : '+';
-            offset[4] = '0' + magnitude / 60 / 10;
-            offset[5] = '0' + magnitude / 60 % 10;
-            offset[7] = '0' + magnitude % 60 / 10;
-            offset[8] = '0' + magnitude % 60 % 10;
-            surface::fill_pixel_rect(frame.x + 32, frame.y + 280, frame.width - 64, 24, PANEL);
+            (void)magnitude;
+            char offset[10];
+            timezones::format_offset(clock_offset_minutes, offset);
+            const int zone = timezones::find(clock_offset_minutes);
+            surface::fill_pixel_rect(frame.x + 32, frame.y + 280, frame.width - 64 - 130, 24, PANEL);
             surface::draw_text(frame.x + 32, frame.y + 280, offset, INK, 1);
+            surface::draw_text(frame.x + 32 + 11 * 6, frame.y + 280,
+                               zone >= 0 ? timezones::ZONES[zone].name : "CUSTOM OFFSET", TEAL, 1);
             surface::fill_pixel_rect(frame.x + 32, frame.y + 310, frame.width - 64, 18, PANEL);
             surface::draw_text(frame.x + 32, frame.y + 310, clock_config_status, MUTED, 1);
             previous_second = second;
@@ -348,6 +358,15 @@ void draw_clock() {
         if (code && (*code == 0x01 || is_close_click(frame, *code))) return;
         if (code) {
             auto key = input::scancode_to_ascii(*code);
+            const bool zone_button = *code == input::SC_MOUSE_CLICK &&
+                in_rect(input::last_click_x(), input::last_click_y(),
+                        frame.x + frame.width - 32 - 120, frame.y + 276, 120, 26);
+            if (zone_button || (key && (*key == 'z' || *key == 'Z'))) {
+                if (pick_timezone()) save_clock_offset();
+                draw_chrome();
+                previous_second = 0xFF;
+                continue;
+            }
             if (key && (*key == '+' || *key == '=') && clock_offset_minutes < clock_offset::MAX) {
                 clock_offset_minutes += clock_offset::STEP;
                 save_clock_offset();
@@ -819,6 +838,75 @@ void wheel_scroll(std::uint8_t code, std::size_t total, std::size_t visible, std
     const std::size_t last = scrollbar::max_first(total, visible);
     if (code == input::SC_WHEEL_UP) first = first > 3 ? first - 3 : 0;
     else first = first + 3 > last ? last : first + 3;
+}
+
+// The time zone list: pick a zone and its offset becomes the clock's offset.
+// Returns true when a zone was chosen.
+bool pick_timezone() {
+    constexpr std::size_t total = timezones::COUNT;
+    std::size_t selected = 0;
+    const int current = timezones::find(clock_offset_minutes);
+    if (current >= 0) selected = static_cast<std::size_t>(current);
+    const std::size_t last_first = scrollbar::max_first(total, LIST_ROWS);
+    std::size_t first = selected > LIST_ROWS / 2 ? selected - LIST_ROWS / 2 : 0;
+    if (first > last_first) first = last_first;
+    while (true) {
+        AppFrame frame = draw_frame("CLOCK", "CHOOSE A TIME ZONE");
+        surface::fill_pixel_rect(frame.x + 28, frame.y + 112, frame.width - 56,
+                                 frame.height - 156, {250, 249, 239});
+        surface::draw_text(frame.x + 48, frame.y + 132,
+                           "ENTER OR CLICK TO CHOOSE   ESC BACK   NO DAYLIGHT SAVING", MUTED, 1);
+        draw_scrollbar(frame.x + frame.width - 60, frame.y + 154, SB_HEIGHT, total, LIST_ROWS, first);
+        for (std::size_t row = 0; row < LIST_ROWS && first + row < total; ++row) {
+            const std::size_t index = first + row;
+            const std::size_t row_y = frame.y + 158 + row * 32;
+            fx::add(frame.x + 40, row_y - 4, list_row_width(frame, total), 26);
+            if (index == selected) {
+                surface::fill_pixel_rect(frame.x + 40, row_y - 4, list_row_width(frame, total), 26,
+                                         {217, 238, 234});
+            }
+            char offset[10];
+            timezones::format_offset(timezones::ZONES[index].minutes, offset);
+            surface::draw_text(frame.x + 54, row_y, offset, index == selected ? INK : MUTED, 1);
+            surface::draw_text(frame.x + 54 + 11 * 6, row_y, timezones::ZONES[index].name,
+                               index == selected ? INK : MUTED, 1);
+        }
+        present_frame(frame);
+
+        const std::uint8_t code = read_press();
+        if (code == 0) continue;
+        if (code == 0x01 || is_close_click(frame, code)) return false;
+        if (code == input::SC_WHEEL_UP || code == input::SC_WHEEL_DOWN) {
+            wheel_scroll(code, total, LIST_ROWS, first);
+            continue;
+        }
+        if (code == input::SC_MOUSE_CLICK) {
+            const int cx = input::last_click_x();
+            const int cy = input::last_click_y();
+            if (scrollbar_click(frame.x + frame.width - 60, frame.y + 154, SB_HEIGHT, cx, cy,
+                                total, LIST_ROWS, first)) continue;
+            for (std::size_t row = 0; row < LIST_ROWS && first + row < total; ++row) {
+                if (in_rect(cx, cy, frame.x + 40, frame.y + 158 + row * 32 - 4,
+                            list_row_width(frame, total), 26)) {
+                    clock_offset_minutes = timezones::ZONES[first + row].minutes;
+                    return true;
+                }
+            }
+            continue;
+        }
+        if (auto arrow = input::decode_arrow_key(code)) {
+            if (*arrow == input::ArrowKey::Up && selected > 0) --selected;
+            else if (*arrow == input::ArrowKey::Down && selected + 1 < total) ++selected;
+            if (selected < first) first = selected;
+            if (selected >= first + LIST_ROWS) first = selected + 1 - LIST_ROWS;
+            continue;
+        }
+        auto key = input::scancode_to_ascii(code);
+        if (key && *key == '\n') {
+            clock_offset_minutes = timezones::ZONES[selected].minutes;
+            return true;
+        }
+    }
 }
 
 void draw_list_scrollbar(const AppFrame& frame, std::size_t total, std::size_t first) {
