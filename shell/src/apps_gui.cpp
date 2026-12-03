@@ -5,6 +5,7 @@
 #include "legacy_shell.hpp"
 #include "pointer.hpp"
 #include "selection.hpp"
+#include "note_format.hpp"
 #include "fx.hpp"
 #include "scrollbar.hpp"
 #include "wifi.hpp"
@@ -860,27 +861,99 @@ void edit_position(const char* text, std::size_t length, std::size_t upto,
     if (upto < length && text[upto] != '\n' && col == NOTE_EDIT_COLS) { ++row; col = 0; }
 }
 
-// The position nearest to a row and column of the note editor.
-std::size_t edit_index_at(const char* text, std::size_t length, std::size_t target_row, std::size_t target_col) {
-    std::size_t r = 0, c = 0;
-    for (std::size_t i = 0; i <= length; ++i) {
-        if (r == target_row && c >= target_col) return i;
-        if (i == length) break;
+// Where a row of the note editor starts and how many characters it holds.
+struct EditRow { std::size_t first; std::size_t len; };
+
+EditRow edit_row(const char* text, std::size_t length, std::size_t target_row) {
+    std::size_t r = 0, first = 0, col = 0;
+    for (std::size_t i = 0; i < length; ++i) {
         if (text[i] == '\n') {
-            ++r;
-            c = 0;
-            if (r > target_row) return i;
+            if (r == target_row) return {first, col};
+            ++r; col = 0; first = i + 1;
             continue;
         }
-        if (c == NOTE_EDIT_COLS) {
-            ++r;
-            c = 0;
-            if (r > target_row) return i;
-            if (r == target_row && c >= target_col) return i;
+        if (col == NOTE_EDIT_COLS) {
+            if (r == target_row) return {first, col};
+            ++r; col = 0; first = i;
         }
-        ++c;
+        ++col;
     }
-    return length;
+    return {first, col};
+}
+
+// How many characters a row is pushed right by its line's alignment.
+std::size_t edit_shift(const char* text, std::size_t length, const EditRow& row) {
+    const auto align = note_format::line_align(text, length, note_format::line_start(text, row.first));
+    if (row.len >= NOTE_EDIT_COLS) return 0;
+    if (align == note_format::Align::Center) return (NOTE_EDIT_COLS - row.len) / 2;
+    if (align == note_format::Align::Right) return NOTE_EDIT_COLS - row.len;
+    return 0;
+}
+
+// The position nearest to a row and a column (in characters from the editor's
+// left edge) of the note editor.
+std::size_t edit_index_at(const char* text, std::size_t length, std::size_t target_row, std::size_t target_col) {
+    const EditRow row = edit_row(text, length, target_row);
+    const std::size_t shift = edit_shift(text, length, row);
+    std::size_t col = target_col > shift ? target_col - shift : 0;
+    std::size_t limit = row.len;
+    // A row that wraps ends before the next one starts: stay on this row.
+    if (row.first + row.len < length && text[row.first + row.len] != '\n' && limit > 0) --limit;
+    if (col > limit) col = limit;
+    return row.first + col;
+}
+
+// Draws `count` characters with their formatting. Bold is drawn twice a pixel
+// apart, italic is the same text sheared to the right, underline is a line.
+// Dim text is a formatting mark itself.
+void draw_note_run(std::size_t x, std::size_t y, const char* text, std::size_t count, unsigned short style) {
+    using namespace note_format;
+    char run[NOTE_EDIT_COLS + 1];
+    if (count > NOTE_EDIT_COLS) count = NOTE_EDIT_COLS;
+    for (std::size_t i = 0; i < count; ++i) run[i] = text[i];
+    run[count] = '\0';
+    surface::Color color = INK;
+    if (style & DIM) color = MUTED;
+    else if (style & (HEAD1 | LINK | MARKER)) color = TEAL;
+    constexpr std::size_t GLYPH_ROWS = 7;
+    std::uint32_t background[GLYPH_ROWS] = {};
+    if (style & ITALIC) {
+        for (std::size_t r = 0; r < GLYPH_ROWS; ++r) background[r] = surface::read_pixel_raw(x, y + r);
+    }
+    surface::draw_text(x, y, run, color, 1);
+    if (style & BOLD) surface::draw_text(x + 1, y, run, color, 1);
+    if (style & ITALIC) {
+        const std::size_t width = count * 6 + 1;
+        for (std::size_t r = 0; r < GLYPH_ROWS; ++r) {
+            const std::size_t lean = (GLYPH_ROWS - 1 - r) / 3;      // top rows lean right, up to 2 pixels
+            if (lean == 0) continue;
+            for (std::size_t i = width; i-- > 0;)
+                surface::draw_pixel_raw(x + i + lean, y + r, surface::read_pixel_raw(x + i, y + r));
+            for (std::size_t i = 0; i < lean; ++i) surface::draw_pixel_raw(x + i, y + r, background[r]);
+        }
+    }
+    if (style & UNDERLINE) surface::fill_pixel_rect(x, y + 9, count * 6, 1, color);
+}
+
+// Draws one row of the note editor, grouping characters that share a style.
+void draw_note_row(std::size_t x, std::size_t y, const char* text, const unsigned short* style,
+                   std::size_t count) {
+    std::size_t start = 0;
+    while (start < count) {
+        std::size_t end = start + 1;
+        while (end < count && style[end] == style[start]) ++end;
+        draw_note_run(x + start * 6, y, text + start, end - start, style[start]);
+        start = end;
+    }
+}
+
+// The formatting buttons above the text: bold, italic, underline, heading,
+// subheading, bullet list, numbered list, centre, right.
+constexpr std::size_t FORMAT_BUTTONS = 9;
+constexpr const char* FORMAT_LABELS[FORMAT_BUTTONS] = {"B", "I", "U", "H1", "H2", "-", "1.", "C", "R"};
+
+std::size_t format_button_x(const AppFrame& frame, std::size_t index) {
+    return frame.x + frame.width - 28 - FORMAT_BUTTONS * 34 + 4 + index * 34;
 }
 
 const char* notes_edit(const char* file_name, bool is_new) {
@@ -912,6 +985,7 @@ const char* notes_edit(const char* file_name, bool is_new) {
     std::size_t cursor = length;            // where typing goes (between characters)
     selection::Range sel;                   // the selected text, if any
     bool follow_cursor = true;              // scroll so the cursor is showing
+    bool link_copied = false;               // a link was just copied with Ctrl+click
     bool dragging = false;                  // the left button is held after pressing in the text
     unsigned drag_tick = 0;                 // paces scrolling while dragging above or below the text
     while (true) {
@@ -943,14 +1017,16 @@ const char* notes_edit(const char* file_name, bool is_new) {
         surface::fill_pixel_rect(frame.x + 28, frame.y + 112, frame.width - 56,
                                  frame.height - 164, {250, 249, 239});
 
+        static unsigned short note_style[NOTE_SIZE];
+        note_format::analyze(note, length, note_style);
         std::size_t row = 0;
         std::size_t column = 0;
         std::size_t row_first = 0;              // index of the first character in this row
-        char line[EDIT_COLS + 1];
         auto flush_row = [&](bool ends_with_newline) {
             if (row < view_first || row >= view_first + EDIT_ROWS) return;
-            line[column] = '\0';
             const std::size_t row_y = frame.y + 130 + (row - view_first) * 20;
+            const std::size_t shift = edit_shift(note, length, EditRow{row_first, column});
+            const std::size_t left = frame.x + 46 + shift * 6;
             // Selected characters get a highlight behind them.
             for (std::size_t k = 0; k <= column; ++k) {
                 const bool in_sel = k < column ? sel.contains(row_first + k)
@@ -959,20 +1035,21 @@ const char* notes_edit(const char* file_name, bool is_new) {
                 std::size_t end = k;
                 while (end + 1 <= column && (end + 1 < column ? sel.contains(row_first + end + 1)
                                                               : (ends_with_newline && sel.contains(row_first + end + 1)))) ++end;
-                surface::fill_pixel_rect(frame.x + 46 + k * 6, row_y - 3, (end - k + 1) * 6, 17, {170, 214, 210});
+                surface::fill_pixel_rect(left + k * 6, row_y - 3, (end - k + 1) * 6, 17, {170, 214, 210});
                 k = end;
             }
-            surface::draw_text(frame.x + 46, row_y, line, INK, 1);
+            draw_note_row(left, row_y, note + row_first, note_style + row_first, column);
         };
         for (std::size_t index = 0; index < length; ++index) {
             if (note[index] == '\n') { flush_row(true); ++row; column = 0; row_first = index + 1; continue; }
             if (column == EDIT_COLS) { flush_row(false); ++row; column = 0; row_first = index; }
-            line[column++] = note[index];
+            ++column;
         }
         flush_row(false);
         if (!saved && caret_row >= view_first && caret_row < view_first + EDIT_ROWS && sel.empty()) {
-            surface::fill_pixel_rect(frame.x + 46 + caret_col * 6, frame.y + 130 + (caret_row - view_first) * 20,
-                                     2, 10, TEAL);
+            const std::size_t caret_shift = edit_shift(note, length, edit_row(note, length, caret_row));
+            surface::fill_pixel_rect(frame.x + 46 + (caret_shift + caret_col) * 6,
+                                     frame.y + 130 + (caret_row - view_first) * 20, 2, 10, TEAL);
         }
         draw_scrollbar(frame.x + frame.width - 56, frame.y + 120, 260, total_rows, EDIT_ROWS, view_first);
         if (saved) surface::draw_text(frame.x + 46, frame.y + frame.height - 55,
@@ -980,9 +1057,12 @@ const char* notes_edit(const char* file_name, bool is_new) {
                                      result[0] == 'S' ? TEAL : CORAL, 1);
         else {
             draw_button(frame.x + frame.width - 110, frame.y + frame.height - 46, 80, "SAVE");
+            for (std::size_t b = 0; b < FORMAT_BUTTONS; ++b)
+                draw_button(format_button_x(frame, b), frame.y + 80, 30, FORMAT_LABELS[b]);
             surface::draw_text(frame.x + 46, frame.y + frame.height - 40,
-                               sel.empty() ? "DRAG TO SELECT TEXT   CTRL+A ALL   CTRL+C COPY"
-                                           : "CTRL+C COPY   CTRL+X CUT   TYPE TO REPLACE", MUTED, 1);
+                               link_copied ? "LINK COPIED - CTRL+V TO PASTE IT"
+                               : sel.empty() ? "CTRL+B BOLD I ITALIC U UNDERLINE T HEADING L LIST E CENTRE R RIGHT"
+                                             : "CTRL+C COPY   CTRL+X CUT   TYPE TO REPLACE", MUTED, 1);
         }
         present_frame(frame);
 
@@ -1031,11 +1111,27 @@ const char* notes_edit(const char* file_name, bool is_new) {
             scrollbar_click(frame.x + frame.width - 56, frame.y + 120, 260,
                             input::last_click_x(), input::last_click_y(),
                             total_rows, EDIT_ROWS, view_first)) continue;
+        link_copied = false;
+        int format_button = -1;
+        if (code == input::SC_MOUSE_CLICK) {
+            for (std::size_t b = 0; b < FORMAT_BUTTONS; ++b)
+                if (in_rect(input::last_click_x(), input::last_click_y(), format_button_x(frame, b),
+                            frame.y + 80, 30, 26)) format_button = static_cast<int>(b);
+        }
         if (code == input::SC_MOUSE_CLICK &&
             in_rect(input::last_click_x(), input::last_click_y(), frame.x + 40, frame.y + 120,
                     frame.width - 100, EDIT_ROWS * 20 + 6)) {
             // A press in the text puts the cursor there and starts a selection.
             cursor = index_at_pointer();
+            std::size_t link_first = 0, link_last = 0;
+            if (input::ctrl_held() &&
+                note_format::link_at(note, length, cursor, link_first, link_last)) {
+                // Ctrl+click on a link copies it; there is no browser to open it in.
+                clipboard::set_text(note + link_first, link_last - link_first);
+                link_copied = true;
+                sel.clear();
+                continue;
+            }
             sel.start(cursor);
             dragging = true;
             drag_tick = 0;
@@ -1085,6 +1181,23 @@ const char* notes_edit(const char* file_name, bool is_new) {
             else delete_selection();
             follow_cursor = true;
         };
+        // Formatting: the buttons and Ctrl shortcuts do the same thing.
+        auto apply_format = [&](int which) {
+            using namespace note_format;
+            switch (which) {
+            case 0: toggle_inline(note, length, sizeof(note), cursor, sel, "**"); break;
+            case 1: toggle_inline(note, length, sizeof(note), cursor, sel, "*"); break;
+            case 2: toggle_inline(note, length, sizeof(note), cursor, sel, "__"); break;
+            case 3: toggle_line(note, length, sizeof(note), cursor, sel, LineKind::Heading1); break;
+            case 4: toggle_line(note, length, sizeof(note), cursor, sel, LineKind::Heading2); break;
+            case 5: toggle_line(note, length, sizeof(note), cursor, sel, LineKind::Bullet); break;
+            case 6: toggle_line(note, length, sizeof(note), cursor, sel, LineKind::Numbered); break;
+            case 7: toggle_line(note, length, sizeof(note), cursor, sel, LineKind::Center); break;
+            default: toggle_line(note, length, sizeof(note), cursor, sel, LineKind::Right); break;
+            }
+            follow_cursor = true;
+        };
+        if (format_button >= 0) { apply_format(format_button); continue; }
         bool menu_save = false;
         if (code == input::SC_MOUSE_RIGHT) {
             // Right-click in the editor: copy, cut, paste, select all, clear or save.
@@ -1135,6 +1248,13 @@ const char* notes_edit(const char* file_name, bool is_new) {
         if (*character == input::KEY_CUT) { cut_text(); continue; }
         if (*character == input::KEY_PASTE) { paste_text(); continue; }
         if (*character == input::KEY_SELECT_ALL) { sel.select_all(length); cursor = length; continue; }
+        if (*character == input::KEY_BOLD) { apply_format(0); continue; }
+        if (*character == input::KEY_ITALIC) { apply_format(1); continue; }
+        if (*character == input::KEY_UNDERLINE) { apply_format(2); continue; }
+        if (*character == input::KEY_HEADING) { apply_format(3); continue; }
+        if (*character == input::KEY_LIST) { apply_format(5); continue; }
+        if (*character == input::KEY_CENTER) { apply_format(7); continue; }
+        if (*character == input::KEY_RIGHT_ALIGN) { apply_format(8); continue; }
         follow_cursor = true;
         if (*character == '\b') {
             if (!sel.empty()) delete_selection();
@@ -1145,7 +1265,8 @@ const char* notes_edit(const char* file_name, bool is_new) {
             }
         } else if (*character == '\n') {
             delete_selection();
-            insert_char('\n');
+            // Enter in a list starts the next item.
+            if (!note_format::continue_list(note, length, sizeof(note), cursor, sel)) insert_char('\n');
         } else if (*character >= 32) {
             delete_selection();
             insert_char(*character);
