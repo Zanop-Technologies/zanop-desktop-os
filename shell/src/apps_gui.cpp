@@ -915,7 +915,6 @@ const char* notes_edit(const char* file_name, bool is_new) {
     bool dragging = false;                  // the left button is held after pressing in the text
     unsigned drag_tick = 0;                 // paces scrolling while dragging above or below the text
     while (true) {
-      desktop-mouse-ui
         // How many rows the note takes (newlines and wrapping).
         std::size_t total_rows = 1;
         {
@@ -937,8 +936,8 @@ const char* notes_edit(const char* file_name, bool is_new) {
         }
         follow_cursor = false;
         if (view_first > last_first) view_first = last_first;
-      
-        AppFrame frame = draw_frame("NOTES", "TYPE A NOTE - SAVE OR ESC WRITES NOTE.TXT");
+
+        AppFrame frame = draw_frame("NOTES", subtitle);
         if (!saved && frame.width > 56 && frame.height > 164)
             fx::add_text(frame.x + 28, frame.y + 112, frame.width - 56, frame.height - 164);
         surface::fill_pixel_rect(frame.x + 28, frame.y + 112, frame.width - 56,
@@ -2994,7 +2993,6 @@ void term_draw(const AppFrame& frame, const char* input_text,
             y += 16;
         }
     }
-    desktop-mouse-ui
     if (max_skip > 0) {
         // Scrollbar on the right edge, only while there is history to scroll.
         const std::size_t track_h = term_rows_shown * 16;
@@ -3009,7 +3007,6 @@ void term_draw(const AppFrame& frame, const char* input_text,
     // The prompt moves as output grows; replace its old hit region.
     fx::clear();
     if (frame.width >= 46) fx::add(frame.x + frame.width - 46, frame.y + 8, 40, 40);
-    main
     const auto prompt_len = text_length(prompt);
     const auto input_len = text_length(input_text);
     if (prompt_len < columns) {
