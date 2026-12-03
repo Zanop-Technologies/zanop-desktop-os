@@ -45,6 +45,15 @@ constexpr char KEY_COPY = 3;
 constexpr char KEY_PASTE = 22;
 constexpr char KEY_CUT = 24;
 constexpr char KEY_SELECT_ALL = 1;   // Ctrl+A
+// Formatting shortcuts for the Notes editor. Codes are the usual control
+// characters, except italic: Ctrl+I would be 9, which is the Tab key.
+constexpr char KEY_BOLD = 2;         // Ctrl+B
+constexpr char KEY_CENTER = 5;       // Ctrl+E
+constexpr char KEY_LIST = 12;        // Ctrl+L
+constexpr char KEY_RIGHT_ALIGN = 18; // Ctrl+R
+constexpr char KEY_HEADING = 20;     // Ctrl+T
+constexpr char KEY_UNDERLINE = 21;   // Ctrl+U
+constexpr char KEY_ITALIC = 29;      // Ctrl+I
 bool ctrl_held();
 
 std::uint8_t read_scancode();                    // blocks until a key event or a click
