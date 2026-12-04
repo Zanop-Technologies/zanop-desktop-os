@@ -2,6 +2,7 @@
 #include "../../compositor/src/surface.hpp"
 #include "embedded_icons.hpp"
 #include "fx.hpp"
+#include "pointer.hpp"
 #include "../../../zanop-kernel/src/fs/fs.hpp"
 
 namespace desktop_shell {
@@ -91,6 +92,7 @@ void load_pins() {
 }
 
 bool save_pins(unsigned mask) {
+    const pointer::Busy busy;
     const std::uint8_t data[] = {
         'P', 'I', 'N', '1', static_cast<std::uint8_t>(mask),
         static_cast<std::uint8_t>(mask ^ ALL_PINS)

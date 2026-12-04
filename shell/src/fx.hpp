@@ -85,7 +85,7 @@ inline std::uint32_t mix(std::uint32_t pixel, int amount) {
 inline void paint(int index, int amount_level, bool pressed) {
     if (index < 0 || static_cast<std::size_t>(index) >= hot_count || !surface::graphics_available()) return;
     const Rect r = hot[index];
-    if (r.text || r.w == 0 || r.h == 0 || r.w * r.h > SAVE_PIXELS) return;
+    if (!r.highlight || r.w == 0 || r.h == 0 || r.w * r.h > SAVE_PIXELS) return;
     if (r.x + r.w > surface::pixel_width() || r.y + r.h > surface::pixel_height()) return;
     for (std::size_t row = 0; row < r.h; ++row)
         for (std::size_t col = 0; col < r.w; ++col)
