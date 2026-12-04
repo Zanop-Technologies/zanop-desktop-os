@@ -27,7 +27,7 @@ inline bool left_down = false;  // last seen state of the left button
 inline bool right_down = false; // ... and of the right button
 inline bool enabled = true;     // false while a screen draws its own pointer
 inline bool compositing = false;
-enum class Shape { automatic, arrow, hand, text, grab, grabbing, resize, wait, forbidden };
+using Shape = fx::Shape;        // defined with the click regions, which can ask for one
 inline Shape shape = Shape::automatic;
 inline void set_shape(Shape value) { shape = value; }
 
@@ -68,10 +68,8 @@ inline void overlay() {
     for (std::size_t row = 0; row < HEIGHT; ++row)
         for (std::size_t column = 0; column < WIDTH; ++column)
             underlay[row * WIDTH + column] = surface::read_pixel_raw(x + column, y + row);
-    const Shape active = shape == Shape::automatic
-        ? (fx::text_at(cursor_x, cursor_y) ? Shape::text
-           : fx::hot_at(cursor_x, cursor_y) >= 0 ? Shape::hand : Shape::arrow)
-        : shape;
+    Shape active = shape == Shape::automatic ? fx::shape_at(cursor_x, cursor_y) : shape;
+    if (active == Shape::grab && left_down) active = Shape::grabbing;   // closed hand while held
     const auto rows = glyph(active);
     for (std::size_t row = 0; row < HEIGHT; ++row) {
         for (std::size_t col = 0; col < WIDTH && rows[row][col]; ++col) {
