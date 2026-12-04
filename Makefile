@@ -79,6 +79,11 @@ KERNEL_SRC_CPP := $(shell find $(KERNEL_DIR)/src -name '*.cpp' ! -name 'main.cpp
 KERNEL_SRC_MAIN := $(KERNEL_DIR)/src/main.cpp
 KERNEL_SRC_ASM  := $(KERNEL_DIR)/src/arch/x86_64/boot.asm
 
+# Ring-3 syscall/usermode entry stubs: usermode.cpp references these nasm
+# symbols (zanop_syscall_entry, zanop_enter_user, ...), and the kernel's
+# Makefile always assembles them -- the desktop link fails without them.
+USERMODE_ASM_OBJ := $(BUILD_DIR)/kernel/usermode_asm.o
+
 # Desktop OS sources. NOTE: unlike KERNEL_SRC_CPP above, this list is
 # explicit per-folder, not a single blanket `find .` -- that's
 # deliberate, so a new top-level folder here doesn't silently get
@@ -94,11 +99,16 @@ ICON_ASSETS := assets/icons/clock.svg assets/icons/calculator.svg \
 
 ALL_SRC_CPP := $(KERNEL_SRC_CPP) $(KERNEL_SRC_MAIN) $(DESKTOP_SRC_CPP)
 
+# FatFs: upstream C, compiled as C++ exactly like the kernel's Makefile does
+# (same compiler, static linkage) -- current src/fs/fs.cpp calls f_open/f_read/
+# f_write directly, so without this object the desktop link fails.
+FATFS_C_OBJ := $(BUILD_DIR)/kernel/fs/fatfs/ff.o
+
 # Flatten object output paths to avoid collisions between the two repos.
 KERNEL_OBJ_CPP := $(patsubst $(KERNEL_DIR)/src/%.cpp,$(BUILD_DIR)/kernel/%.o,$(KERNEL_SRC_CPP) $(KERNEL_SRC_MAIN))
 DESKTOP_OBJ_CPP := $(patsubst %.cpp,$(BUILD_DIR)/desktop/%.o,$(DESKTOP_SRC_CPP))
-OBJ_CPP := $(KERNEL_OBJ_CPP) $(DESKTOP_OBJ_CPP)
-OBJ_ASM := $(BUILD_DIR)/boot.o
+OBJ_CPP := $(KERNEL_OBJ_CPP) $(DESKTOP_OBJ_CPP) $(FATFS_C_OBJ)
+OBJ_ASM := $(BUILD_DIR)/boot.o $(USERMODE_ASM_OBJ)
 
 KERNEL_BIN := $(BUILD_DIR)/zanop-desktop-os.bin
 PAYLOAD_ISO_ROOT := $(BUILD_DIR)/payload/iso
@@ -126,6 +136,10 @@ $(BUILD_DIR)/kernel/%.o: $(KERNEL_DIR)/src/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/kernel/fs/fatfs/ff.o: $(KERNEL_DIR)/src/fs/fatfs/ff.c
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -x c++ -c $< -o $@
+
 # This legacy interactive shell moved to the desktop side as
 # shell/src/legacy_shell.cpp (imported from zanop-kernel/src/shell);
 # the kernel's own copy stays excluded from the desktop image.
@@ -152,6 +166,10 @@ $(BUILD_DIR)/desktop/shell/src/desktop.o $(BUILD_DIR)/desktop/shell/src/taskbar.
 
 $(BUILD_DIR)/boot.o: $(KERNEL_DIR)/src/arch/x86_64/boot.asm
 	@mkdir -p $(BUILD_DIR)
+	$(AS) $(ASFLAGS) $< -o $@
+
+$(USERMODE_ASM_OBJ): $(KERNEL_DIR)/src/arch/x86_64/usermode.asm
+	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) $< -o $@
 
 # Build a compact BIOS GRUB payload for the installer to copy to ATA.
