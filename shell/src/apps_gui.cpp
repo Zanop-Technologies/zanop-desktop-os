@@ -206,7 +206,9 @@ void draw_button(std::size_t x, std::size_t y, std::size_t w, const char* label)
 // A small pop-up menu at the pointer (right-click). Shows `count` labels, waits,
 // and returns the index of the item clicked, or -1 if the person clicked
 // elsewhere, pressed ESC or right-clicked again. The caller redraws its screen
-// afterwards, which also removes the menu.
+// afterwards, which also removes the menu. A label starting with '~' is shown
+// greyed out (without the '~'): it cannot be chosen, and the pointer shows the
+// not-allowed cursor over it; clicking it leaves the menu open.
 int context_menu(int at_x, int at_y, const char* const* labels, std::size_t count) {
     constexpr std::size_t ITEM_H = 26;
     constexpr std::size_t WIDTH = 120;
@@ -232,9 +234,12 @@ int context_menu(int at_x, int at_y, const char* const* labels, std::size_t coun
     surface::fill_pixel_rect(x + 4, y + 4, WIDTH, height, {7, 16, 25});      // shadow
     surface::fill_pixel_rect(x - 2, y - 2, WIDTH + 4, height + 4, TEAL);     // border
     for (std::size_t i = 0; i < count; ++i) {
+        const bool off = labels[i][0] == '~';
         surface::fill_pixel_rect(x, y + i * ITEM_H, WIDTH, ITEM_H, {232, 240, 242});
-        surface::draw_text(x + 12, y + i * ITEM_H + 8, labels[i], INK, 1);
-        fx::add(x, y + i * ITEM_H, WIDTH, ITEM_H);
+        surface::draw_text(x + 12, y + i * ITEM_H + 8, off ? labels[i] + 1 : labels[i],
+                           off ? MUTED : INK, 1);
+        if (off) fx::add_shape(x, y + i * ITEM_H, WIDTH, ITEM_H, fx::Shape::forbidden);
+        else fx::add(x, y + i * ITEM_H, WIDTH, ITEM_H);
     }
     surface::present_rect(x - 2, y - 2, WIDTH + 10, height + 10);
     while (true) {
@@ -242,8 +247,14 @@ int context_menu(int at_x, int at_y, const char* const* labels, std::size_t coun
         if (code == input::SC_MOUSE_CLICK) {
             const int cx = input::last_click_x();
             const int cy = input::last_click_y();
-            for (std::size_t i = 0; i < count; ++i)
-                if (in_rect(cx, cy, x, y + i * ITEM_H, WIDTH, ITEM_H)) { forget_menu(); return static_cast<int>(i); }
+            bool on_unavailable = false;
+            for (std::size_t i = 0; i < count; ++i) {
+                if (!in_rect(cx, cy, x, y + i * ITEM_H, WIDTH, ITEM_H)) continue;
+                if (labels[i][0] == '~') { on_unavailable = true; break; }
+                forget_menu();
+                return static_cast<int>(i);
+            }
+            if (on_unavailable) continue;      // greyed out: nothing happens, the menu stays
             forget_menu();
             return -1;
         }
@@ -295,6 +306,7 @@ void save_clock_offset() {
         clock_config_status = "SESSION ONLY (NO DISK)";
         return;
     }
+    const pointer::Busy busy;
     std::uint8_t data[clock_offset::SIZE]{};
     const bool saved = clock_offset::encode(clock_offset_minutes, data) &&
                        FS::write_file(CLOCK_PATH, data, sizeof(data));
@@ -554,7 +566,7 @@ void draw_calculator() {
             if (!sel.empty()) { labels[n] = "COPY SELECTION"; actions[n++] = C_SEL; }
             if (expression[0]) { labels[n] = "COPY EXPRESSION"; actions[n++] = C_EXPR; }
             if (has_result && result[0] != 'E') { labels[n] = "COPY RESULT"; actions[n++] = C_RESULT; }
-            if (clipboard::has_contents()) { labels[n] = "PASTE"; actions[n++] = C_PASTE; }
+            labels[n] = clipboard::has_contents() ? "PASTE" : "~PASTE"; actions[n++] = C_PASTE;
             if (expression[0]) { labels[n] = "CLEAR"; actions[n++] = C_CLEAR; }
             if (n == 0) continue;
             const int choice = context_menu(input::last_click_x(), input::last_click_y(), labels, n);
@@ -815,6 +827,7 @@ void draw_scrollbar(std::size_t x, std::size_t y, std::size_t h, std::size_t tot
     fx::add(x, y, 20, 20);
     fx::add(x, y + h - 20, 20, 20);
     fx::add_shape(x, track_y, 20, track_h, fx::Shape::hand);   // clicking the track jumps there
+    fx::add_shape(x + 2, thumb_y, 16, thumb_h, fx::Shape::grab); // the thumb can be dragged
 }
 
 // A click at (cx, cy): if it hit that scrollbar, scrolls `first` and returns true.
@@ -826,6 +839,11 @@ bool scrollbar_click(std::size_t x, std::size_t y, std::size_t h, int cx, int cy
         if (first > 0) --first;
     } else if (cy >= static_cast<int>(y + h - 22)) {
         if (first < last) ++first;
+    } else if (!pointer::thumb_drag.active &&
+               scrollbar::thumb_hit(cy, static_cast<int>(y + 22), h - 44, total, visible, first)) {
+        // A press on the thumb grabs it; it moves with the pointer, not under it.
+        pointer::begin_thumb_drag(static_cast<int>(x + 10), static_cast<int>(y + 22), h - 44,
+            scrollbar::thumb_grab(cy, static_cast<int>(y + 22), h - 44, total, visible, first));
     } else {
         first = scrollbar::first_for_click(h - 44, total, visible,
                                            static_cast<std::size_t>(cy) - (y + 22));
@@ -1300,7 +1318,7 @@ const char* notes_edit(const char* file_name, bool is_new) {
             } else if (length > 0) {
                 labels[n] = "COPY ALL"; actions[n++] = E_COPY;
             }
-            if (clipboard::has_contents()) { labels[n] = "PASTE"; actions[n++] = E_PASTE; }
+            labels[n] = clipboard::has_contents() ? "PASTE" : "~PASTE"; actions[n++] = E_PASTE;
             if (length > 0) {
                 labels[n] = "SELECT ALL"; actions[n++] = E_ALL;
                 labels[n] = "CLEAR"; actions[n++] = E_CLEAR;
@@ -1326,7 +1344,9 @@ const char* notes_edit(const char* file_name, bool is_new) {
             if (length == 0 && is_new) {
                 return "EMPTY NOTE NOT CREATED";       // nothing typed: do not leave an empty file
             }
-            if (FS::create_file(path, note)) result = "SAVED";
+            bool created = false;
+            { const pointer::Busy busy; created = FS::create_file(path, note); }
+            if (created) result = "SAVED";
             else result = "COULD NOT SAVE THE NOTE";
             saved = true;
             continue;
@@ -1564,7 +1584,7 @@ void draw_notes() {
                         labels[n] = "NEW NOTE"; actions[n++] = M_NEW;
                         labels[n] = "REFRESH";  actions[n++] = M_REFRESH;
                     }
-                    if (notes_can_paste()) { labels[n] = "PASTE"; actions[n++] = M_PASTE; }
+                    labels[n] = notes_can_paste() ? "PASTE" : "~PASTE"; actions[n++] = M_PASTE;
                     const int choice = context_menu(cx, cy, labels, n);
                     if (choice >= 0) {
                         switch (actions[choice]) {
@@ -1619,6 +1639,7 @@ void draw_notes() {
         }
         if (confirming_delete) {
             if ((key == 'y' || key == 'Y') && list.count > 0 && marked_total > 1) {
+                const pointer::Busy busy;
                 std::size_t deleted = 0;
                 for (std::size_t i = list.count; i-- > 0;) {
                     if (!marks.get(i)) continue;
@@ -1630,6 +1651,7 @@ void draw_notes() {
                 selected = 0;
                 status = deleted > 0 ? count_message(deleted, " NOTES DELETED") : "!COULD NOT DELETE THE NOTES";
             } else if ((key == 'y' || key == 'Y') && list.count > 0) {
+                const pointer::Busy busy;
                 char path[48];
                 notes_path(path, sizeof(path), list.names[selected]);
                 status = FS::remove_file(path) ? "NOTE DELETED" : "COULD NOT DELETE THE NOTE";
@@ -1680,6 +1702,7 @@ void draw_notes() {
                     notes_path(new_path, sizeof(new_path), new_name);
                     // Write the copy first and delete the original only once the copy exists,
                     // so a failure can never lose the note.
+                    const pointer::Busy busy;
                     char content[NOTE_SIZE];
                     clear_text(content, sizeof(content));
                     const char* source = FS::read_file(old_path);
@@ -1935,6 +1958,7 @@ bool path_exists(const char* path) {
 
 // Copies a file or a whole folder (with everything inside it).
 bool copy_tree(const char* source, const char* target, int depth) {
+    const pointer::Busy busy;
     if (!FS::is_directory(source)) return copy_file_contents(source, target);
     if (depth > 5 || !FS::create_directory(target)) return false;
     bool all_ok = true;
@@ -1953,6 +1977,7 @@ bool copy_tree(const char* source, const char* target, int depth) {
 
 // Deletes a file, or a folder with everything inside it.
 bool remove_tree(const char* path, int depth) {
+    const pointer::Busy busy;
     if (!FS::is_directory(path)) return FS::remove_file(path);
     if (depth > 5) return false;
     for (std::size_t guard = 0; guard < 256; ++guard) {
@@ -2035,6 +2060,7 @@ const char* paste_into(const char* dir) {
             if (!entry_exists(dir, name)) break;
         }
         if (!append_path(target, sizeof(target), dir, name)) return "!PATH TOO LONG";
+        const pointer::Busy busy;
         return FS::create_file(target, current.text) ? "PASTED AS A NEW DOCUMENT" : "!COULD NOT PASTE";
     }
     if (current.entry_count <= 1) return paste_entry(dir, current.path, current.is_directory);
@@ -2129,6 +2155,7 @@ enum FileAction { FA_OPEN, FA_COPY, FA_RENAME, FA_DELETE, FA_PASTE,
 
 // Deletes a file or an empty folder; returns the status message.
 const char* delete_entry(const FS::DirectoryEntry& entry, const char* entry_path) {
+    const pointer::Busy busy;
     const bool removed = entry.is_directory ? FS::remove_directory(entry_path)
                                             : FS::remove_file(entry_path);
     if (removed) return "ENTRY DELETED";
@@ -2176,6 +2203,7 @@ const char* run_file_action(FileAction action, const char* dir,
     for (; name[n] != '\0'; ++n) full[n] = name[n];
     for (std::size_t i = 0; i <= text_length(suffix); ++i) full[n + i] = suffix[i];
     char new_path[48];
+    const pointer::Busy busy;
     const bool ok = append_path(new_path, sizeof(new_path), dir, full) &&
         (action == FA_NEW_FOLDER ? FS::create_directory(new_path) : FS::create_file(new_path, ""));
     if (!ok) return "!COULD NOT CREATE IT";
@@ -2424,19 +2452,19 @@ void draw_file_manager() {
             if (on_row && marks.total(count) > 1) {
                 add_item("COPY", FA_COPY);
                 add_item("DELETE", FA_DELETE);
-                if (clipboard::has_contents()) add_item("PASTE", FA_PASTE);
+                add_item(clipboard::has_contents() ? "PASTE" : "~PASTE", FA_PASTE);
             } else if (on_row) {
                 add_item("OPEN", FA_OPEN);
                 add_item("COPY", FA_COPY);
                 add_item("RENAME", FA_RENAME);
                 add_item("DELETE", FA_DELETE);
-                if (clipboard::has_contents()) add_item("PASTE", FA_PASTE);
+                add_item(clipboard::has_contents() ? "PASTE" : "~PASTE", FA_PASTE);
             } else if (in_rect(cx, cy, frame.x + 28, frame.y + 112, frame.width - 56, frame.height - 164)) {
                 add_item("NEW FILE", FA_NEW_FILE);
                 add_item("NEW FOLDER", FA_NEW_FOLDER);
                 add_item("NEW DOCUMENT", FA_NEW_DOCUMENT);
                 add_item("REFRESH", FA_REFRESH);
-                if (clipboard::has_contents()) add_item("PASTE", FA_PASTE);
+                add_item(clipboard::has_contents() ? "PASTE" : "~PASTE", FA_PASTE);
             }
             if (menu_count == 0) continue;
             const int choice = context_menu(cx, cy, labels, menu_count);
@@ -2548,6 +2576,7 @@ void draw_file_manager() {
             if (!FS::directory_entry(current_directory, selected, entry)) continue;
             char entry_path[48];
             if (!append_path(entry_path, sizeof(entry_path), current_directory, entry.name)) continue;
+            const pointer::Busy busy;
             const bool removed = entry.is_directory
                 ? FS::remove_directory(entry_path) : FS::remove_file(entry_path);
             if (removed) {
@@ -3217,9 +3246,15 @@ void term_draw(const AppFrame& frame, const char* input_text,
     // The prompt moves as output grows; replace its old hit region.
     fx::clear();
     if (frame.width >= 46) fx::add(frame.x + frame.width - 46, frame.y + 8, 40, 40);
-    if (max_skip > 0)                                          // the scrollbar track is clickable
-        fx::add_shape(frame.x + frame.width - 16 - TERM_BAR_W, frame.y + 76, TERM_BAR_W,
-                      term_rows_shown * 16, fx::Shape::hand);
+    if (max_skip > 0) {                                        // the scrollbar track is clickable
+        const std::size_t bar_x = frame.x + frame.width - 16 - TERM_BAR_W;
+        const std::size_t track_h = term_rows_shown * 16;
+        fx::add_shape(bar_x, frame.y + 76, TERM_BAR_W, track_h, fx::Shape::hand);
+        fx::add_shape(bar_x + 2,                                // and the thumb can be dragged
+            frame.y + 76 + scrollbar::thumb_offset(track_h, total, term_rows_shown, skip),
+            TERM_BAR_W - 4, scrollbar::thumb_height(track_h, total, term_rows_shown),
+            fx::Shape::grab);
+    }
     const auto prompt_len = text_length(prompt);
     const auto input_len = text_length(input_text);
     if (prompt_len < columns) {
@@ -3279,7 +3314,16 @@ void draw_terminal() {
             const int cy = input::last_click_y();
             const std::size_t bar_x = frame.x + frame.width - 16 - TERM_BAR_W;
             const std::size_t track_h = term_rows_shown * 16;
-            if (term_max_back > 0 && in_rect(cx, cy, bar_x, frame.y + 76, TERM_BAR_W, track_h)) {
+            if (term_max_back > 0 && !pointer::thumb_drag.active &&
+                in_rect(cx, cy, bar_x, frame.y + 76, TERM_BAR_W, track_h) &&
+                scrollbar::thumb_hit(cy, static_cast<int>(frame.y + 76), track_h,
+                                     term_rows_total, term_rows_shown, term_view_skip)) {
+                // A press on the thumb grabs it; it moves with the pointer, not under it.
+                pointer::begin_thumb_drag(static_cast<int>(bar_x + TERM_BAR_W / 2),
+                    static_cast<int>(frame.y + 76), track_h,
+                    scrollbar::thumb_grab(cy, static_cast<int>(frame.y + 76), track_h,
+                                          term_rows_total, term_rows_shown, term_view_skip));
+            } else if (term_max_back > 0 && in_rect(cx, cy, bar_x, frame.y + 76, TERM_BAR_W, track_h)) {
                 const std::size_t skip = scrollbar::first_for_click(
                     track_h, term_rows_total, term_rows_shown,
                     static_cast<std::size_t>(cy) - (frame.y + 76));
@@ -3348,7 +3392,7 @@ void draw_terminal() {
             if (line && line[0]) { labels[n] = "COPY LINE"; actions[n++] = T_LINE; }
             if (term_used > 0) { labels[n] = "COPY OUTPUT"; actions[n++] = T_OUTPUT; }
             if (input_len > 0) { labels[n] = "COPY COMMAND"; actions[n++] = T_INPUT; }
-            if (clipboard::has_contents()) { labels[n] = "PASTE"; actions[n++] = T_PASTE; }
+            labels[n] = clipboard::has_contents() ? "PASTE" : "~PASTE"; actions[n++] = T_PASTE;
             labels[n] = "CLEAR SCREEN"; actions[n++] = T_CLEAR;
             const int choice = context_menu(cx, cy, labels, n);
             if (choice >= 0) {
@@ -3661,7 +3705,7 @@ bool desktop_right_click(int px, int py) {
         labels[n] = "NEW DOCUMENT"; actions[n++] = FA_NEW_DOCUMENT;
         labels[n] = "REFRESH";      actions[n++] = FA_REFRESH;
     }
-    if (clipboard::has_contents()) { labels[n] = "PASTE"; actions[n++] = FA_PASTE; }
+    labels[n] = clipboard::has_contents() ? "PASTE" : "~PASTE"; actions[n++] = FA_PASTE;
     const int choice = context_menu(px, py, labels, n);
     if (choice < 0) return false;
     if (actions[choice] == FA_OPEN) return desktop_open_at(px, py);

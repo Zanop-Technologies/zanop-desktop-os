@@ -12,6 +12,7 @@
 #include "../../compositor/src/surface.hpp"
 #include "../../input/src/input.hpp"
 #include "fx.hpp"
+#include "scrollbar.hpp"
 
 namespace desktop_shell {
 namespace pointer {
@@ -30,6 +31,20 @@ inline bool compositing = false;
 using Shape = fx::Shape;        // defined with the click regions, which can ask for one
 inline Shape shape = Shape::automatic;
 inline void set_shape(Shape value) { shape = value; }
+
+// Dragging a scrollbar thumb. While the button is held, service() reports a
+// click on the track at the thumb's new place, so every scrollbar handles the
+// drag with the code it already has for clicks. See scrollbar.hpp.
+struct ThumbDrag { bool active; int bar_x; int track_top; int track_h; int grab; int last_y; };
+inline ThumbDrag thumb_drag = {false, 0, 0, 0, 0, 0};
+inline void begin_thumb_drag(int bar_x, int track_top, std::size_t track_h, int grab) {
+    thumb_drag = {true, bar_x, track_top, static_cast<int>(track_h), grab, cursor_y};
+    shape = Shape::grabbing;
+}
+inline void end_thumb_drag() {
+    thumb_drag.active = false;
+    shape = Shape::automatic;
+}
 
 inline const char* const* glyph(Shape value) {
     static const char* const arrow[] = {"#           ","##          ","#.#         ","#..#        ","#...#       ","#....#      ","#.....#     ","#......#    ","#.......#   ","#....#####  ","#..#.#      ","#.# #.#     ","##  #.#     ","#    #.#    ","     ###    ","            "};
@@ -93,7 +108,7 @@ inline void overlay() {
 // Registered with surface::set_present_hook().
 inline void on_present() {
     if (compositing || fx::busy) return;
-    if (enabled) {                       // hover/press highlight under the pointer
+    if (enabled && !thumb_drag.active) { // hover/press highlight under the pointer (not mid-drag)
         fx::px = cursor_x; fx::py = cursor_y; fx::pdown = left_down;
         fx::on_flip();
     }
@@ -109,6 +124,21 @@ inline void refresh() {
                           WIDTH, HEIGHT); // the present hook redraws the pointer
     if (shown_x != cursor_x || shown_y != cursor_y) overlay(); // no hook installed
 }
+
+// Shows the wait cursor for as long as it lives: put one in the scope of a slow
+// job (a save, a delete, a copy) and the pointer turns into the hourglass for
+// the job, then goes back. Nested ones are harmless.
+struct Busy {
+    Shape before;
+    Busy() : before(shape) {
+        if (shape != Shape::wait) { shape = Shape::wait; refresh(); }
+    }
+    ~Busy() {
+        if (before != Shape::wait) { shape = before; refresh(); }
+    }
+    Busy(const Busy&) = delete;
+    Busy& operator=(const Busy&) = delete;
+};
 
 // Applies one mouse packet. Returns true if it is a new left-button press.
 inline bool apply(const input::MouseEvent& event) {
@@ -146,12 +176,24 @@ inline bool service(int& click_x, int& click_y) {
         }
         if (right_pressed) input::add_right_click(cursor_x, cursor_y);
     }
+    bool dragged = false;
+    if (thumb_drag.active) {
+        if (!left_down) end_thumb_drag();
+        else if (cursor_y != thumb_drag.last_y) {
+            thumb_drag.last_y = cursor_y;
+            click_x = thumb_drag.bar_x;
+            click_y = scrollbar::drag_click_y(cursor_y, thumb_drag.grab,
+                          thumb_drag.track_top, static_cast<std::size_t>(thumb_drag.track_h));
+            clicked = true;
+            dragged = true;
+        }
+    }
     fx::px = cursor_x; fx::py = cursor_y; fx::pdown = left_down;
     if (moved) {
-        fx::on_move();                   // fade the hover highlight in/out
+        if (!thumb_drag.active) fx::on_move();   // fade the hover highlight in/out
         refresh();
     }
-    if (clicked && fx::cur >= 0) {       // show the press before the screen reacts
+    if (clicked && !dragged && fx::cur >= 0) {   // show the press before the screen reacts
         fx::flash_pressed();
         overlay();
     }

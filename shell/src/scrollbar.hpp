@@ -44,5 +44,35 @@ constexpr std::size_t first_for_click(std::size_t track_h, std::size_t total,
     return first > range ? range : first;
 }
 
+// -- dragging the thumb ------------------------------------------------------
+// A press on the thumb remembers where inside it the pointer grabbed (`grab`,
+// pixels below the thumb's centre). While the button stays down, the pointer
+// reports a click at drag_click_y(), which first_for_click() turns into the
+// thumb moving with the pointer instead of jumping to centre under it.
+
+// Is track-relative position `cy` (screen y) on the thumb? `track_top` is the
+// screen y of the track, `first` the first visible row.
+constexpr bool thumb_hit(int cy, int track_top, std::size_t track_h, std::size_t total,
+                         std::size_t visible, std::size_t first) {
+    if (total <= visible) return false;
+    const int top = track_top + static_cast<int>(thumb_offset(track_h, total, visible, first));
+    return cy >= top && cy < top + static_cast<int>(thumb_height(track_h, total, visible));
+}
+
+// Where a press at `cy` grabbed the thumb, relative to its centre.
+constexpr int thumb_grab(int cy, int track_top, std::size_t track_h, std::size_t total,
+                         std::size_t visible, std::size_t first) {
+    const int top = track_top + static_cast<int>(thumb_offset(track_h, total, visible, first));
+    return cy - (top + static_cast<int>(thumb_height(track_h, total, visible) / 2));
+}
+
+// The click position to report while the pointer is at `cursor_y`: where the
+// thumb's centre should be, kept inside the track so the scrollbar still sees it.
+constexpr int drag_click_y(int cursor_y, int grab, int track_top, std::size_t track_h) {
+    const int y = cursor_y - grab;
+    const int last = track_top + static_cast<int>(track_h) - 1;
+    return y < track_top ? track_top : (y > last ? last : y);
+}
+
 } // namespace scrollbar
 } // namespace desktop_shell
