@@ -22,6 +22,7 @@
 #include "drivers/vga.hpp"
 #include "../../../zanop-kernel/src/auth/auth_shell.hpp"
 #include "../../login/src/login_screen.hpp"
+#include "fx.hpp"
 
 namespace {
 char line[256];
@@ -94,6 +95,51 @@ void chd_command(const char* target) {
 void con_command(const char* target) {
     char path[48]; resolve(target, path, sizeof(path));
     list(path[0] ? path : current_directory);
+}
+
+// -- hidden memorial (con /user/MSCE.txt) -----------------------------------
+// Frame pacing reuses the timestamp-counter delay from fx.hpp (Zanop has no
+// timer interrupt in the shell). Host builds of the shell tests compile the
+// delay as a no-op, because fx's calibration touches I/O ports that only
+// exist on real hardware / QEMU.
+void animation_delay(unsigned ms) {
+#ifndef ZANOP_HOST_TEST
+    desktop_shell::fx::delay_ms(ms);
+#else
+    (void)ms;
+#endif
+}
+// Exact-argument gate: only the literal text below opens the memorial, so
+// every other `con` invocation keeps its directory-listing behavior (and
+// near-misses like /user/MSCE.tx or a trailing space stay ordinary).
+bool is_memorial_target(const char* target) {
+    const char* magic = "/user/MSCE.txt";
+    size_t i = 0;
+    while (magic[i]) { if (target[i] != magic[i]) return false; ++i; }
+    return target[i] == '\0';
+}
+// A short, paced reveal in memory of John Admans' grandfather, who passed
+// away on December 1. Deliberately absent from the hlp output. Each row goes
+// out through the normal emit sink, so it renders the same on the VGA
+// terminal and in the graphical Terminal app; the total stays well under two
+// seconds so the shell is never blocked for long.
+void memorial_screen() {
+    static const char* const rows[] = {
+        "   .  .  .",
+        "  .       .",
+        " .  REST   .",
+        " .   IN    .",
+        " .  PEACE  .",
+        "  .       .",
+        " ",
+        "John Admans' Grandpa",
+        "Since December 1",
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+        output(rows[i]);
+        animation_delay(120);
+    }
+    animation_delay(600);
 }
 void cre_command(const char* tail) {
     if (token(tail, "dir")) {
@@ -192,7 +238,14 @@ void run_command(const char* line_text) {
 
     // -- ECMXS commands (the native set) -----------------------------------
     if (token(rest, "chd")) { chd_command(arg(rest + 3)); return; }
-    if (token(rest, "con")) { con_command(arg(rest + 3)); return; }
+    if (token(rest, "con")) {
+        const char* target = arg(rest + 3);
+        // Hidden memorial: exact argument only; everything else is a normal
+        // directory listing.
+        if (is_memorial_target(target)) { memorial_screen(); return; }
+        con_command(target);
+        return;
+    }
     if (token(rest, "cre")) { cre_command(arg(rest + 3)); return; }
     if (token(rest, "del")) {
         const char* tail = arg(rest + 3);
