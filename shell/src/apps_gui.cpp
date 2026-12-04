@@ -814,6 +814,7 @@ void draw_scrollbar(std::size_t x, std::size_t y, std::size_t h, std::size_t tot
     }
     fx::add(x, y, 20, 20);
     fx::add(x, y + h - 20, 20, 20);
+    fx::add_shape(x, track_y, 20, track_h, fx::Shape::hand);   // clicking the track jumps there
 }
 
 // A click at (cx, cy): if it hit that scrollbar, scrolls `first` and returns true.
@@ -3216,6 +3217,9 @@ void term_draw(const AppFrame& frame, const char* input_text,
     // The prompt moves as output grows; replace its old hit region.
     fx::clear();
     if (frame.width >= 46) fx::add(frame.x + frame.width - 46, frame.y + 8, 40, 40);
+    if (max_skip > 0)                                          // the scrollbar track is clickable
+        fx::add_shape(frame.x + frame.width - 16 - TERM_BAR_W, frame.y + 76, TERM_BAR_W,
+                      term_rows_shown * 16, fx::Shape::hand);
     const auto prompt_len = text_length(prompt);
     const auto input_len = text_length(input_text);
     if (prompt_len < columns) {
