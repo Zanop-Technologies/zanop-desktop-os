@@ -660,10 +660,11 @@ void draw_calculator() {
 }
 
 // -- NOTES ------------------------------------------------------------------
-// One note per .txt file in /home/DOCS. The list screen picks a note (or
+// One note per .txt file in /home/Documents. The list screen picks a note (or
 // makes, renames or deletes one); the editor edits a single note. The file the
 // app always used (note.txt) is simply the first note, so nothing is lost.
-constexpr const char* NOTES_DIR = "/home/DOCS";
+constexpr const char* NOTES_DIR = "/home/Documents";
+constexpr const char* OLD_NOTES_DIR = "/home/DOCS";   // where earlier versions kept notes
 constexpr std::size_t NOTES_MAX = 32;
 constexpr std::size_t NOTE_SIZE = 256;     // the file system holds 255 characters per file
 
@@ -683,8 +684,29 @@ void notes_path(char* out, std::size_t capacity, const char* file_name) {
 // Notes written by the old Notes app may sit in the root as /note.txt; copy
 // that into the notes folder once (the original is left alone).
 void notes_migrate_legacy() {
-    if (FS::read_file("/home/DOCS/NOTE.TXT") != nullptr) return;
-    if (const char* old_note = FS::read_file("/note.txt")) FS::create_file("/home/DOCS/NOTE.TXT", old_note);
+    if (!FS::is_directory(NOTES_DIR)) FS::create_directory(NOTES_DIR);   // a disk made by an older version
+    if (FS::read_file("/home/Documents/NOTE.TXT") == nullptr) {
+        if (const char* old_note = FS::read_file("/note.txt")) FS::create_file("/home/Documents/NOTE.TXT", old_note);
+    }
+    // Notes saved in /home/DOCS by earlier versions move to /home/Documents.
+    if (!FS::is_directory(OLD_NOTES_DIR) || !FS::is_directory(NOTES_DIR)) return;
+    FS::DirectoryEntry entry{};
+    for (std::size_t i = 0; FS::directory_entry(OLD_NOTES_DIR, 0, entry); ++i) {
+        if (entry.is_directory || i >= NOTES_MAX) break;
+        char from[48], to[48];
+        std::size_t n = 0;
+        for (const char* p = OLD_NOTES_DIR; *p; ++p) from[n++] = *p;
+        from[n++] = '/';
+        for (const char* p = entry.name; *p && n + 1 < sizeof(from); ++p) from[n++] = *p;
+        from[n] = '\0';
+        notes_path(to, sizeof(to), entry.name);
+        std::uint8_t data[NOTE_SIZE];
+        std::size_t size = 0;
+        const bool have = FS::read_file(from, data, sizeof(data), size);
+        std::size_t existing = 0;
+        if (have && !FS::file_size(to, existing)) FS::write_file(to, data, size);
+        if (!FS::remove_file(from)) break;                    // keep going only while files can be moved
+    }
 }
 
 const char* paste_into(const char* dir);   // defined with the Files app below
@@ -3520,7 +3542,7 @@ namespace desktop_shell {
 namespace {
 
 // Things the user creates on the desktop live in this folder.
-constexpr const char* DESKTOP_DIR = "/Desktop";
+constexpr const char* DESKTOP_DIR = "/home/Desktop";
 constexpr std::size_t DESKTOP_COLUMNS = 3;
 constexpr std::size_t DESKTOP_ROWS = 4;
 constexpr std::size_t DESKTOP_MAX = DESKTOP_COLUMNS * DESKTOP_ROWS;
