@@ -214,6 +214,10 @@ void run() {
                         ? menubar::NONE : label;
                     menu_open = false;
                     redraw_opening(menu_open, &menu);
+                } else if (wifi_status_hit(click_x, click_y)) {
+                    g_dropdown = menubar::NONE;          // the Wi-Fi status in the top bar opens the Wi-Fi screen
+                    menu_open = false;
+                    launch_app("wifi", menu_open, menu);
                 } else if (g_dropdown != menubar::NONE) {
                     const int item = menubar::item_at(g_dropdown, click_x, click_y);
                     if (item >= 0) {

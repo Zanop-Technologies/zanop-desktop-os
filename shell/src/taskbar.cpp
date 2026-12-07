@@ -25,6 +25,17 @@ int g_open_progress = 100;   // 0..100: how far the button has grown in
 void set_open_app(const char* app) { g_open_app = app; g_open_progress = 100; }
 void set_open_progress(int percent) { g_open_progress = percent < 0 ? 0 : (percent > 100 ? 100 : percent); }
 
+namespace {
+constexpr int STATUS_RIGHT_GAP = 100;     // the READY / MOUSE column and some air
+constexpr int STATUS_LEFT_GAP = 276;
+}
+
+bool wifi_status_hit(int x, int y) {
+    if (!surface::graphics_available() || surface::pixel_width() < 800) return false;
+    const int width = static_cast<int>(surface::pixel_width());
+    return y >= 4 && y < 38 && x >= width - STATUS_LEFT_GAP && x < width - STATUS_RIGHT_GAP;
+}
+
 void draw_top_bar() {
     if (surface::graphics_available()) {
         const std::size_t width = surface::pixel_width();
@@ -57,6 +68,7 @@ void draw_top_bar() {
                 }
             }
             text[n] = '\0';
+            fx::add(width - STATUS_LEFT_GAP, 6, STATUS_LEFT_GAP - STATUS_RIGHT_GAP, 30);   // clickable: opens Wi-Fi
             surface::draw_text(width - 270, 18, text,
                                net.connected() ? surface::Color{83, 220, 206}
                                                : surface::Color{165, 184, 193}, 1);
