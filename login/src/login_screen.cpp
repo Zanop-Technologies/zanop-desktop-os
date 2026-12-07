@@ -20,6 +20,7 @@ struct Form {
     std::size_t length[3];
     int active;
     int role;
+    bool no_password;     // create the account without a password (Tab toggles it)
 };
 
 struct EditResult {
@@ -85,6 +86,7 @@ void form_reset(Form& form) {
     }
     form.active = 0;
     form.role = 1;
+    form.no_password = false;
 }
 
 bool get_user_count(std::size_t& count) {
@@ -174,6 +176,11 @@ void draw_graphical(const char* title, const char* subtitle, const Form& form,
         const bool active = form.active == field;
         char value[48];
         field_value(form, field, value, sizeof(value), field > 0);
+        if (field > 0 && form.no_password) {
+            value[0] = '\0';
+            const char* none = "(NO PASSWORD)";
+            for (std::size_t i = 0; none[i] != '\0' && i + 1 < sizeof(value); ++i) { value[i] = none[i]; value[i + 1] = '\0'; }
+        }
         surface::draw_text(panel_x + 28, y, field_label(field),
                            active ? surface::Color{83, 220, 206} : surface::Color{165, 184, 193}, 1);
         surface::fill_pixel_rect(panel_x + 28, y + 13, panel_width - 56, 24,
@@ -182,6 +189,12 @@ void draw_graphical(const char* title, const char* subtitle, const Form& form,
         const char* shown = active && value[0] == '\0' ? "_" : value;
         surface::draw_text(panel_x + 38, y + 19, shown, {238, 245, 248}, 1);
         y += 42;
+    }
+    if (text_fields == 3) {
+        surface::draw_text(panel_x + 28, y, form.no_password ? "[X] NO PASSWORD   (TAB TO CHANGE)"
+                                                              : "[ ] NO PASSWORD   (TAB TO CHANGE)",
+                           form.no_password ? surface::Color{83, 220, 206} : surface::Color{165, 184, 193}, 1);
+        y += 26;
     }
 
     if (role_field) {
@@ -218,7 +231,11 @@ void draw_text_mode(const char* title, const char* subtitle, const Form& form,
         field_value(form, field, value, sizeof(value), field > 0);
         VGA::writer.put_at(0, static_cast<std::size_t>(row), active ? '>' : ' ');
         vga_puts(row, 2, field_label(field));
-        vga_puts(row, 22, value);
+        vga_puts(row, 22, (field > 0 && form.no_password) ? "(NO PASSWORD)" : value);
+        row += 2;
+    }
+    if (text_fields == 3) {
+        vga_puts(row, 2, form.no_password ? "[X] NO PASSWORD (TAB TO CHANGE)" : "[ ] NO PASSWORD (TAB TO CHANGE)");
         row += 2;
     }
 
@@ -267,7 +284,23 @@ EditResult edit_fields(Form& form, int text_fields, bool role_field, int role_ma
             continue;
         }
 
+        if (key == '\t') {
+            if (text_fields == 3) {                      // account creation forms only
+                form.no_password = !form.no_password;
+                if (form.no_password) {
+                    for (int f = 1; f < 3; ++f) { form.length[f] = 0; form.text[f][0] = '\0'; }
+                    if (form.active > 0 && form.active < text_fields) form.active = 0;
+                }
+                error[0] = '\0';
+            }
+            continue;
+        }
+
         if (key == '\n' || key == '\r') {
+            if (form.no_password && text_fields == 3 && form.active == 0) {
+                if (role_field) { form.active = text_fields; error[0] = '\0'; continue; }
+                return {true, false};
+            }
             if (form.active < text_fields - 1) {
                 ++form.active;
                 error[0] = '\0';
@@ -343,7 +376,7 @@ void login_account() {
     char error[ERROR_CAP] = {};
     while (true) {
         const EditResult result = edit_fields(form, 2, false, 0, "SIGN IN",
-                                              "ENTER YOUR ACCOUNT", error);
+                                              "NO PASSWORD ON THE ACCOUNT? LEAVE IT EMPTY", error);
         if (result.cancelled) {
             form_reset(form);
             error[0] = '\0';
@@ -354,12 +387,7 @@ void login_account() {
             form.active = 0;
             continue;
         }
-        if (form.length[1] == 0) {
-            text_copy(error, "PASSWORD REQUIRED", ERROR_CAP);
-            form.active = 1;
-            continue;
-        }
-        if (auth::login(form.text[0], form.text[1])) return;
+        if (auth::login(form.text[0], form.text[1])) return;     // an empty password works for accounts without one
 
         text_copy(error, "INVALID USERNAME OR PASSWORD", ERROR_CAP);
         form.length[1] = 0;
@@ -409,12 +437,12 @@ void open_users() {
             form.active = 0;
             continue;
         }
-        if (!valid_password(form.text[1])) {
+        if (!form.no_password && !valid_password(form.text[1])) {
             text_copy(error, "PASSWORD MUST BE 8-127 CHARACTERS", ERROR_CAP);
             form.active = 1;
             continue;
         }
-        if (!text_equal(form.text[1], form.text[2])) {
+        if (!form.no_password && !text_equal(form.text[1], form.text[2])) {
             text_copy(error, "PASSWORDS DO NOT MATCH", ERROR_CAP);
             form.length[2] = 0;
             form.text[2][0] = '\0';
@@ -427,7 +455,9 @@ void open_users() {
             continue;
         }
 
-        const auto status = auth::create_user(form.text[0], form.text[1], role_value(form.role));
+        const auto status = form.no_password
+            ? auth::create_user_without_password(form.text[0], role_value(form.role))
+            : auth::create_user(form.text[0], form.text[1], role_value(form.role));
         if (status == auth::Status::Ok) {
             show_message("SYSTEM > USERS", "USER CREATED");
             return;
