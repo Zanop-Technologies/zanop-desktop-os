@@ -87,10 +87,8 @@ void form_reset(Form& form) {
     form.role = 1;
 }
 
-std::size_t user_count() {
-    std::size_t count = 0;
-    if (!auth::user_count(&count)) return 0;
-    return count;
+bool get_user_count(std::size_t& count) {
+    return auth::user_count(&count);
 }
 
 const char* field_label(int field) {
@@ -339,49 +337,6 @@ void show_message(const char* title, const char* message) {
     }
 }
 
-bool setup_account() {
-    Form form;
-    form_reset(form);
-    char error[ERROR_CAP] = {};
-    while (true) {
-        const EditResult result = edit_fields(form, 3, false, 0, "FIRST RUN SETUP",
-                                              "CREATE THE SUPERADMIN ACCOUNT", error);
-        if (result.cancelled) {
-            form_reset(form);
-            error[0] = '\0';
-            continue;
-        }
-        if (!valid_username(form.text[0])) {
-            text_copy(error, "USERNAME: 1-31 LETTERS DIGITS _ -", ERROR_CAP);
-            form.active = 0;
-            continue;
-        }
-        if (!valid_password(form.text[1])) {
-            text_copy(error, "PASSWORD MUST BE 8-127 CHARACTERS", ERROR_CAP);
-            form.active = 1;
-            continue;
-        }
-        if (!text_equal(form.text[1], form.text[2])) {
-            text_copy(error, "PASSWORDS DO NOT MATCH", ERROR_CAP);
-            form.length[2] = 0;
-            form.text[2][0] = '\0';
-            form.active = 2;
-            continue;
-        }
-
-        const int before = static_cast<int>(user_count());
-        const auto status = auth::bootstrap(form.text[0], form.text[1]);
-        if (static_cast<int>(user_count()) > before) return true;
-
-        text_copy(error, auth::status_text(status), ERROR_CAP);
-        form.length[1] = 0;
-        form.text[1][0] = '\0';
-        form.length[2] = 0;
-        form.text[2][0] = '\0';
-        form.active = 1;
-    }
-}
-
 void login_account() {
     Form form;
     form_reset(form);
@@ -418,10 +373,11 @@ void login_account() {
 namespace login_screen {
 
 void run() {
-    if (user_count() == 0) {
-        setup_account();
-        auth::logout();
+    std::size_t count = 0;
+    while (!get_user_count(count)) {
+        show_message("SIGN IN", "ACCOUNT STORAGE ERROR");
     }
+    if (count == 0) return;
     login_account();
 }
 
@@ -471,9 +427,8 @@ void open_users() {
             continue;
         }
 
-        const int before = static_cast<int>(user_count());
         const auto status = auth::create_user(form.text[0], form.text[1], role_value(form.role));
-        if (static_cast<int>(user_count()) > before) {
+        if (status == auth::Status::Ok) {
             show_message("SYSTEM > USERS", "USER CREATED");
             return;
         }

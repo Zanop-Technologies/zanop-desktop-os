@@ -21,9 +21,11 @@ constexpr Color GOLD{236, 174, 92};
 constexpr Color RED{197, 73, 70};
 constexpr std::size_t CURSOR_WIDTH = 10;
 constexpr std::size_t CURSOR_HEIGHT = 14;
+constexpr std::size_t ACCOUNT_FIELD_CAPACITY = 128;
+constexpr std::size_t ACCOUNT_USERNAME_MAX = 31;
 
 enum class Page : std::uint8_t {
-    Welcome, License, Edition, Review, Target, Confirm, Formatting, Complete, Blocked
+    Welcome, License, Account, Edition, Review, Target, Confirm, Formatting, Complete, Blocked
 };
 
 Page page = Page::Welcome;
@@ -38,6 +40,10 @@ std::uint32_t cursor_underlay[CURSOR_WIDTH * CURSOR_HEIGHT];
 std::uint64_t system_memory_bytes = 0;
 const std::uint8_t* boot_payload_data = nullptr;
 std::size_t boot_payload_size = 0;
+char account_fields[3][ACCOUNT_FIELD_CAPACITY] = {};
+std::size_t account_field_lengths[3] = {};
+int account_active_field = 0;
+const char* account_error = nullptr;
 
 bool memory_sufficient() {
     const std::uint64_t required = maximum ? 1000000000ull : 250000000ull;
@@ -51,6 +57,147 @@ bool inside(int x, int y, int left, int top, int width, int height) {
 void draw_button(int x, int y, int width, const char* label, bool primary) {
     surface::fill_pixel_rect(x, y, width, 44, primary ? TEAL : NAVY);
     surface::draw_text(x + 16, y + 17, label, primary ? DEEP : WHITE, 1);
+}
+
+bool account_name_character(char character) {
+    return (character >= 'a' && character <= 'z') ||
+        (character >= 'A' && character <= 'Z') ||
+        (character >= '0' && character <= '9') ||
+        character == '_' || character == '-';
+}
+
+void clear_account_form() {
+    for (std::size_t field = 0; field < 3; ++field) {
+        account_field_lengths[field] = 0;
+        for (std::size_t index = 0; index < ACCOUNT_FIELD_CAPACITY; ++index) {
+            account_fields[field][index] = '\0';
+        }
+    }
+    account_active_field = 0;
+    account_error = nullptr;
+}
+
+bool read_account_count(std::size_t& count) {
+    if (!auth::user_count(&count)) {
+        account_error = "ACCOUNT STORAGE ERROR";
+        return false;
+    }
+    return true;
+}
+
+void draw_account_field(std::size_t width, int y, int field,
+                        const char* label, bool masked) {
+    const bool active = account_active_field == field;
+    surface::draw_text(232, y, label, active ? TEAL : MUTED, 1);
+    surface::fill_pixel_rect(232, y + 14, width - 272, 34,
+                             active ? TEAL : Color{206, 218, 217});
+    surface::fill_pixel_rect(235, y + 17, width - 278, 28, WHITE);
+
+    char shown[49];
+    std::size_t length = account_field_lengths[field];
+    if (length >= sizeof(shown)) length = sizeof(shown) - 1;
+    for (std::size_t index = 0; index < length; ++index) {
+        shown[index] = masked ? '*' : account_fields[field][index];
+    }
+    shown[length] = '\0';
+    if (active && length == 0) shown[0] = '_', shown[1] = '\0';
+    surface::draw_text(246, y + 25, shown, INK, 1);
+}
+
+bool submit_account_form() {
+    std::size_t count = 0;
+    if (!read_account_count(count)) return false;
+    if (count != 0) {
+        page = Page::Edition;
+        return true;
+    }
+    if (account_field_lengths[0] == 0) {
+        account_error = "ENTER A USERNAME";
+        account_active_field = 0;
+        return false;
+    }
+    if (account_field_lengths[1] < 8) {
+        account_error = "PASSWORD MUST BE AT LEAST 8 CHARACTERS";
+        account_active_field = 1;
+        return false;
+    }
+    if (account_field_lengths[1] != account_field_lengths[2]) {
+        account_error = "PASSWORDS DO NOT MATCH";
+        account_active_field = 2;
+        return false;
+    }
+    for (std::size_t index = 0; index < account_field_lengths[1]; ++index) {
+        if (account_fields[1][index] != account_fields[2][index]) {
+            account_error = "PASSWORDS DO NOT MATCH";
+            account_active_field = 2;
+            return false;
+        }
+    }
+
+    const auth::Status status = auth::bootstrap(account_fields[0], account_fields[1]);
+    if (status != auth::Status::Ok) {
+        account_error = auth::status_text(status);
+        for (std::size_t field = 1; field < 3; ++field) {
+            account_field_lengths[field] = 0;
+            for (std::size_t index = 0; index < ACCOUNT_FIELD_CAPACITY; ++index) {
+                account_fields[field][index] = '\0';
+            }
+        }
+        account_active_field = 1;
+        return false;
+    }
+
+    clear_account_form();
+    page = Page::Edition;
+    return true;
+}
+
+bool handle_account_key(std::uint8_t scancode) {
+    std::size_t count = 0;
+    if (!read_account_count(count)) return true;
+    if (count != 0) {
+        if (scancode == 0x1C) page = Page::Edition;
+        return scancode == 0x1C;
+    }
+
+    if (scancode == 0x0F) {
+        account_active_field = (account_active_field + 1) % 3;
+        account_error = nullptr;
+        return true;
+    }
+    if (scancode == 0x1C) {
+        account_error = nullptr;
+        if (account_active_field < 2) {
+            ++account_active_field;
+        } else {
+            submit_account_form();
+        }
+        return true;
+    }
+
+    const auto character = input::scancode_to_ascii(scancode);
+    if (!character) return false;
+    if (*character == '\b' || *character == 127) {
+        if (account_field_lengths[account_active_field] == 0) return false;
+        --account_field_lengths[account_active_field];
+        account_fields[account_active_field][account_field_lengths[account_active_field]] = '\0';
+        account_error = nullptr;
+        return true;
+    }
+    if (*character < 32 || *character > 126) return false;
+
+    const std::size_t field = static_cast<std::size_t>(account_active_field);
+    const std::size_t max_length = field == 0
+        ? ACCOUNT_USERNAME_MAX : ACCOUNT_FIELD_CAPACITY - 1;
+    if (account_field_lengths[field] >= max_length) return false;
+    if (field == 0 && !account_name_character(*character)) {
+        account_error = "USERNAME USES LETTERS, NUMBERS, _ OR -";
+        return true;
+    }
+    account_fields[field][account_field_lengths[field]++] = *character;
+    account_fields[field][account_field_lengths[field]] = '\0';
+    account_error = nullptr;
+    return true;
 }
 
 // Close button in the top-right corner of every page (except while formatting).
@@ -124,16 +271,46 @@ void draw_full_shell(std::size_t width, std::size_t height, const char* section)
     surface::fill_pixel_rect(28, 154, 140, 1, {65, 84, 96});
     surface::draw_text(28, 182, "01  WELCOME", MUTED, 1);
     surface::draw_text(28, 214, "02  LICENSE", MUTED, 1);
-    surface::draw_text(28, 246, "03  EDITION", page == Page::Edition ? TEAL : MUTED, 1);
-    surface::draw_text(28, 278, "04  REVIEW", page == Page::Review ? TEAL : MUTED, 1);
-    surface::draw_text(28, 310, "05  INSTALL", page == Page::Blocked ? GOLD : MUTED, 1);
+    surface::draw_text(28, 246, "03  USER SETUP", page == Page::Account ? TEAL : MUTED, 1);
+    surface::draw_text(28, 278, "04  EDITION", page == Page::Edition ? TEAL : MUTED, 1);
+    surface::draw_text(28, 310, "05  REVIEW", page == Page::Review ? TEAL : MUTED, 1);
+    const bool installing = page == Page::Target || page == Page::Confirm ||
+        page == Page::Formatting || page == Page::Complete || page == Page::Blocked;
+    surface::draw_text(28, 342, "06  INSTALL",
+                       page == Page::Blocked ? GOLD : (installing ? TEAL : MUTED), 1);
 
     surface::draw_text(232, 28, "ZANOP DESKTOP OS", INK, 1);
     surface::fill_pixel_rect(232, 52, width - 260, 1, {204, 215, 215});
 }
 
+void draw_account(std::size_t width, std::size_t height) {
+    draw_full_shell(width, height, "03  USER SETUP");
+    surface::draw_text(232, 84, "CREATE YOUR SUPERADMIN ACCOUNT", INK, 2);
+    std::size_t count = 0;
+    if (!read_account_count(count)) {
+        surface::draw_text(232, 136, "ACCOUNT STORAGE ERROR", RED, 1);
+    } else if (count != 0) {
+        surface::draw_text(232, 136, "A USER ACCOUNT IS ALREADY CONFIGURED", MUTED, 1);
+    } else {
+        surface::draw_text(232, 122, "THIS ACCOUNT WILL BE USED TO SIGN IN AFTER INSTALLATION", MUTED, 1);
+        draw_account_field(width, 154, 0, "USERNAME", false);
+        draw_account_field(width, 222, 1, "PASSWORD", true);
+        draw_account_field(width, 290, 2, "CONFIRM PASSWORD", true);
+        surface::draw_text(232, 360, "CLICK OR TAB TO SELECT A FIELD", MUTED, 1);
+        surface::draw_text(232, 384, "ENTER MOVES FORWARD; CONFIRM CREATES", MUTED, 1);
+    }
+    if (account_error != nullptr) {
+        surface::draw_text(232, 416, account_error, RED, 1);
+    }
+
+    const int button_y = static_cast<int>(height) - 72;
+    draw_button(220, button_y, 116, "BACK", false);
+    draw_button(static_cast<int>(width) - 230, button_y, 206,
+                count != 0 ? "CONTINUE" : "CREATE ACCOUNT", true);
+}
+
 void draw_edition(std::size_t width, std::size_t height) {
-    draw_full_shell(width, height, "03  EDITION");
+    draw_full_shell(width, height, "04  EDITION");
     surface::draw_text(232, 84, "CHOOSE YOUR BARKS GUI", INK, 2);
     surface::draw_text(232, 122, "SELECT A PROFILE FOR THIS MACHINE", MUTED, 1);
 
@@ -168,7 +345,7 @@ void draw_edition(std::size_t width, std::size_t height) {
 }
 
 void draw_review(std::size_t width, std::size_t height) {
-    draw_full_shell(width, height, "04  REVIEW");
+    draw_full_shell(width, height, "05  REVIEW");
     surface::draw_text(232, 84, "REVIEW REQUIREMENTS", INK, 2);
     surface::draw_text(232, 136, maximum ? "BARKS MAXIMUM GUI" : "BARKS LITE GUI", INK, 2);
     surface::draw_text(232, 190, maximum ? "MINIMUM MEMORY     1 GB RAM" : "MINIMUM MEMORY     250 MB RAM", MUTED, 1);
@@ -209,7 +386,7 @@ bool target_is_large_enough() {
 }
 
 void draw_target(std::size_t width, std::size_t height) {
-    draw_full_shell(width, height, "05  DISK");
+    draw_full_shell(width, height, "06  INSTALL");
     surface::draw_text(232, 84, "SEARCH FOR A TARGET DISK", INK, 2);
     surface::draw_text(232, 122, "SELECT AN IDE DISK TO FORMAT", MUTED, 1);
 
@@ -244,7 +421,7 @@ void draw_target(std::size_t width, std::size_t height) {
 }
 
 void draw_confirm(std::size_t width, std::size_t height) {
-    draw_full_shell(width, height, "06  FORMAT");
+    draw_full_shell(width, height, "06  INSTALL");
     surface::draw_text(232, 88, "CONFIRM DISK FORMAT", INK, 2);
     surface::fill_pixel_rect(232, 152, width - 272, 184, {255, 241, 232});
     surface::fill_pixel_rect(232, 152, 6, 184, RED);
@@ -263,7 +440,7 @@ void draw_confirm(std::size_t width, std::size_t height) {
 }
 
 void draw_progress(std::size_t width, std::size_t height, std::size_t percent) {
-    draw_full_shell(width, height, "06  FORMAT");
+    draw_full_shell(width, height, "06  INSTALL");
     surface::draw_text(232, 100, "FORMATTING BARKS VOLUME", INK, 2);
     surface::draw_text(232, 156, "WRITING FILESYSTEM METADATA", MUTED, 1);
     const std::size_t bar_width = width > 320 ? width - 300 : 20;
@@ -277,7 +454,7 @@ void draw_progress(std::size_t width, std::size_t height, std::size_t percent) {
 }
 
 void draw_complete(std::size_t width, std::size_t height) {
-    draw_full_shell(width, height, "07  READY");
+    draw_full_shell(width, height, "06  INSTALL");
     surface::draw_text(232, 96, "FILESYSTEM READY", INK, 2);
     surface::fill_pixel_rect(232, 166, width - 272, 138, {232, 248, 242});
     surface::fill_pixel_rect(232, 166, 6, 138, TEAL);
@@ -289,7 +466,7 @@ void draw_complete(std::size_t width, std::size_t height) {
 }
 
 void draw_blocked(std::size_t width, std::size_t height) {
-    draw_full_shell(width, height, "05  INSTALL");
+    draw_full_shell(width, height, "06  INSTALL");
     surface::draw_text(232, 92, "INSTALLATION PAUSED", INK, 2);
     surface::fill_pixel_rect(232, 160, width - 272, 190, WHITE);
     surface::fill_pixel_rect(232, 160, 6, 190, RED);
@@ -336,6 +513,8 @@ void draw_page() {
     const std::size_t height = surface::pixel_height();
     if (page == Page::Welcome || page == Page::License) {
         draw_simple_page(width, height);
+    } else if (page == Page::Account) {
+        draw_account(width, height);
     } else if (page == Page::Edition) {
         draw_edition(width, height);
     } else if (page == Page::Review) {
@@ -385,7 +564,30 @@ bool activate_at_cursor(bool& exit_requested) {
             return true;
         }
         if (accepted && cursor_y >= button_y && cursor_x >= static_cast<int>(width) - 180) {
-            page = Page::Edition;
+            page = Page::Account;
+            return true;
+        }
+    } else if (page == Page::Account) {
+        if (cursor_y >= button_y && cursor_x < 340) {
+            page = Page::License;
+            return true;
+        }
+        std::size_t count = 0;
+        if (!read_account_count(count)) return true;
+        if (count == 0) {
+            for (int field = 0; field < 3; ++field) {
+                const int field_y = 168 + field * 68;
+                if (inside(cursor_x, cursor_y, 232, field_y,
+                           static_cast<int>(width) - 272, 34)) {
+                    account_active_field = field;
+                    account_error = nullptr;
+                    return true;
+                }
+            }
+        }
+        if (cursor_y >= button_y && cursor_x >= static_cast<int>(width) - 230) {
+            if (count != 0) page = Page::Edition;
+            else submit_account_form();
             return true;
         }
     } else if (page == Page::Edition) {
@@ -402,7 +604,7 @@ bool activate_at_cursor(bool& exit_requested) {
             return true;
         }
         if (cursor_y >= button_y && cursor_x < 340) {
-            page = Page::License;
+            page = Page::Account;
             return true;
         }
         if (cursor_y >= button_y && cursor_x >= static_cast<int>(width) - 176) {
@@ -484,7 +686,8 @@ bool handle_key(std::uint8_t scancode) {
     if (scancode == 0x01) {
         if (page == Page::Welcome) return false;
         if (page == Page::License) page = Page::Welcome;
-        else if (page == Page::Edition) page = Page::License;
+        else if (page == Page::Account) page = Page::License;
+        else if (page == Page::Edition) page = Page::Account;
         else if (page == Page::Review) page = Page::Edition;
         else if (page == Page::Target) page = Page::Review;
         else if (page == Page::Confirm) page = Page::Target;
@@ -497,6 +700,7 @@ bool handle_key(std::uint8_t scancode) {
         accepted = !accepted;
         return true;
     }
+    if (page == Page::Account) return handle_account_key(scancode);
     if (page == Page::Edition) {
         if (scancode == 0x02) { maximum = false; return true; }
         if (scancode == 0x03) { maximum = true; return true; }
@@ -542,7 +746,7 @@ bool handle_key(std::uint8_t scancode) {
     if (page == Page::Complete && scancode == 0x1C) return false;
     if (scancode != 0x1C) return false;
     if (page == Page::Welcome) page = Page::License;
-    else if (page == Page::License && accepted) page = Page::Edition;
+    else if (page == Page::License && accepted) page = Page::Account;
     else if (page == Page::Edition) page = Page::Review;
     else return false;
     return true;
@@ -608,6 +812,7 @@ void run_graphical() {
     page = Page::Welcome;
     accepted = false;
     maximum = false;
+    clear_account_form();
     cursor_x = static_cast<int>(surface::pixel_width() / 2);
     cursor_y = static_cast<int>(surface::pixel_height() / 2);
     draw_page();

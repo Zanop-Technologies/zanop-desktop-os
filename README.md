@@ -79,6 +79,11 @@ hit testing share `desktop_tiles()`, while the launcher uses `desktop_apps()` --
 shows a one-time notice that the install shortcut may be removed. The
 notice is dismissed by any keypress and does not return on later boots.
 
+The live desktop opens without requiring an account, so it can be tried
+before installation. First-account setup is step 3 of Setup, after License
+and before Edition; the account is saved to the target disk during
+installation, and installed systems ask the user to sign in at boot.
+
 Create an x86_64 VM, attach `zanop-desktop-os.iso` as its optical disk,
 and boot from the optical drive. The installer can format a selected
 ATA target after explicit confirmation; formatting erases that target.
