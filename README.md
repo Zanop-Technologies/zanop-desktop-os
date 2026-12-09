@@ -92,7 +92,7 @@ Use a disposable virtual disk for testing.
 ## Current Limits
 
 - PS/2 mouse input supports pointer movement and desktop clicks.
-- Notes persist on a formatted ATA filesystem; without one, they stay in RAM.
+- Files and Notes persist on a formatted ATA filesystem. With no usable disk, Zanop keeps the whole folder tree in RAM, so saving works but everything is lost at power off.
 - Snake uses WASD because extended arrow-key scancodes are not decoded.
 - The desktop currently supports one focused app window at a time.
 
@@ -101,19 +101,23 @@ Use a disposable virtual disk for testing.
 ```text
 /
 ├── system/
-│   ├── commands
-│   ├── programs
+│   ├── bin        commands
+│   ├── apps       programs
 │   ├── icons
 │   ├── fonts
-│   └── engine
+│   └── engine     kernel / core
+├── etc            system settings
+├── var            logs and cache
 ├── temp
 ├── mnt
 ├── external
 └── home/
-  ├── Desktop
-  ├── DOCS
-  ├── Videos
-  └── Music
+    ├── Desktop
+    ├── Documents  (Notes saves here)
+    ├── Downloads
+    ├── Pictures
+    ├── Videos
+    └── Music
 ```
 
 The System folder is protected from deletion.

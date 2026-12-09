@@ -102,7 +102,7 @@ ALL_SRC_CPP := $(KERNEL_SRC_CPP) $(KERNEL_SRC_MAIN) $(DESKTOP_SRC_CPP)
 # FatFs: upstream C, compiled as C++ exactly like the kernel's Makefile does
 # (same compiler, static linkage) -- current src/fs/fs.cpp calls f_open/f_read/
 # f_write directly, so without this object the desktop link fails.
-FATFS_C_OBJ := $(BUILD_DIR)/kernel/fs/fatfs/ff.o
+FATFS_C_OBJ := $(BUILD_DIR)/kernel/fs/fatfs/ff.o $(BUILD_DIR)/kernel/fs/fatfs/ffunicode.o
 
 # Flatten object output paths to avoid collisions between the two repos.
 KERNEL_OBJ_CPP := $(patsubst $(KERNEL_DIR)/src/%.cpp,$(BUILD_DIR)/kernel/%.o,$(KERNEL_SRC_CPP) $(KERNEL_SRC_MAIN))
@@ -137,6 +137,11 @@ $(BUILD_DIR)/kernel/%.o: $(KERNEL_DIR)/src/%.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/kernel/fs/fatfs/ff.o: $(KERNEL_DIR)/src/fs/fatfs/ff.c
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -x c++ -c $< -o $@
+
+# Long file names (FF_USE_LFN 1) need FatFs's code page tables as well.
+$(BUILD_DIR)/kernel/fs/fatfs/ffunicode.o: $(KERNEL_DIR)/src/fs/fatfs/ffunicode.c
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -x c++ -c $< -o $@
 
