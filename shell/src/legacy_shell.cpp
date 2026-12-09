@@ -189,7 +189,7 @@ void tsk_command() {
         number(info.pid); out(" "); output(info.name);
     }
 }
-void hlp_command() {
+void help_command() {
     output("ECMXS commands:");
     output("  chd <dir>            move into a directory");
     output("  con [dir]            list directory contents");
@@ -204,7 +204,7 @@ void hlp_command() {
     output("  pwd                  print working directory");
     output("  clr                  clear the screen");
     output("  echo <text>          print text");
-    output("  hlp                  this list");
+    output("  help                  this list");
     output("POSIX spellings are accepted as translations:");
     output("  ls=con cd=chd mkdir='cre dir' touch=cre rmdir='del --dir'");
     output("  cat=con-of-file write=wrt ps='sy tsk' free='sy stat' clear=clr");
@@ -264,7 +264,7 @@ void run_command(const char* line_text) {
     if (token(rest, "pwd")) { output(current_directory); return; }
     if (token(rest, "clr")) { clear_out(); return; }
     if (token(rest, "echo")) { output(arg(rest + 4)); return; }
-    if (token(rest, "hlp")) { hlp_command(); return; }
+    if (token(rest, "help")) { help_command(); return; }
 
     // -- POSIX spellings, kept as translations onto the ECMXS commands -----
     // ls [path] -> con [path]
@@ -332,7 +332,7 @@ void run_command(const char* line_text) {
 
 void run() {
     init();
-    output("Zanop ECMXS shell ready (type hlp)");
+    output("Zanop ECMXS shell ready (type help)");
     while (true) {
         out(computer_name()); out("@shell~"); out(current_directory); out("$ ");
         const size_t count = Terminal::read_line(line, sizeof(line));
