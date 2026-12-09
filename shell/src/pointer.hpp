@@ -13,6 +13,7 @@
 #include "../../input/src/input.hpp"
 #include "fx.hpp"
 #include "scrollbar.hpp"
+#include "windows.hpp"
 
 namespace desktop_shell {
 namespace pointer {
@@ -76,8 +77,7 @@ inline void center() {
 // Draws the pointer onto the display (not into the persistent back buffer): it
 // is painted into the back buffer, that small rectangle is flipped, and the
 // saved pixels are put back so the back buffer stays pointer-free.
-inline void overlay() {
-    if (!enabled || !surface::graphics_available()) return;
+inline void paint_pointer() {
     const std::size_t x = static_cast<std::size_t>(cursor_x);
     const std::size_t y = static_cast<std::size_t>(cursor_y);
     for (std::size_t row = 0; row < HEIGHT; ++row)
@@ -95,12 +95,40 @@ inline void overlay() {
                                                       : surface::Color{244, 248, 242});
         }
     }
-    compositing = true;
-    surface::present_rect(x, y, WIDTH, HEIGHT);
-    compositing = false;
+}
+
+// Puts back the pixels paint_pointer() covered.
+inline void unpaint_pointer() {
+    const std::size_t x = static_cast<std::size_t>(cursor_x);
+    const std::size_t y = static_cast<std::size_t>(cursor_y);
     for (std::size_t row = 0; row < HEIGHT; ++row)
         for (std::size_t column = 0; column < WIDTH; ++column)
             surface::draw_pixel_raw(x + column, y + row, underlay[row * WIDTH + column]);
+}
+
+inline void overlay() {
+    if (!enabled || !surface::graphics_available()) return;
+    const std::size_t x = static_cast<std::size_t>(cursor_x);
+    const std::size_t y = static_cast<std::size_t>(cursor_y);
+    paint_pointer();
+    compositing = true;
+    surface::present_rect(x, y, WIDTH, HEIGHT);
+    compositing = false;
+    unpaint_pointer();
+    shown_x = cursor_x;
+    shown_y = cursor_y;
+}
+
+// A full-screen present() copies the whole frame to the display, which takes a
+// while; the pointer lives only on the display, so it used to disappear for that
+// time on every redraw (every key press in the Calculator, say). pointer::present()
+// draws it into the frame just before the copy; on_present() (run by the copy
+// itself) takes it out of the frame again before anything else touches it.
+inline bool flip_has_pointer = false;
+inline void after_full_flip() {
+    if (!flip_has_pointer) return;
+    flip_has_pointer = false;
+    unpaint_pointer();
     shown_x = cursor_x;
     shown_y = cursor_y;
 }
@@ -122,11 +150,24 @@ inline void restore_after_paint() {
 // Registered with surface::set_present_hook().
 inline void on_present() {
     if (compositing || fx::busy) return;
+    after_full_flip();
     if (enabled && !thumb_drag.active) { // hover/press highlight under the pointer (not mid-drag)
         fx::px = cursor_x; fx::py = cursor_y; fx::pdown = left_down;
         fx::on_flip();
     }
     overlay();
+}
+
+// Use this instead of surface::present() for a full-screen flip.
+inline void (*before_flip)() = nullptr;   // set by the apps: cuts off what hangs out of a small window
+inline void present() {
+    if (before_flip) before_flip();
+    if (enabled && surface::graphics_available() && !compositing && !fx::busy) {
+        paint_pointer();
+        flip_has_pointer = true;
+    }
+    surface::present();
+    after_full_flip();                    // in case the hook did not run
 }
 
 // Moves the pointer on the display after cursor_x/cursor_y changed: the old
@@ -210,6 +251,17 @@ inline bool service(int& click_x, int& click_y) {
     if (clicked && !dragged && fx::cur >= 0) {   // show the press before the screen reacts
         fx::flash_pressed();
         overlay();
+    }
+    // While a window shows, its minimise button and the bottom-bar buttons are
+    // handled here, so no app has to know about them (see windows.hpp). The
+    // window comes back by itself when it is shown again; the click is spent.
+    if (clicked && !dragged && wm::cur >= 0 && wm::action_hook) {
+        const int action = wm::click_action(click_x, click_y);
+        if (action != wm::NO_ACTION) {
+            if (thumb_drag.active) end_thumb_drag();
+            clicked = false;
+            wm::action_hook(action);
+        }
     }
     return clicked;
 }

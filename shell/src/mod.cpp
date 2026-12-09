@@ -5,6 +5,7 @@
 #include "apps_gui.hpp"
 #include "pointer.hpp"
 #include "menubar.hpp"
+#include "windows.hpp"
 #include "fx.hpp"
 #include "../../compositor/src/window.hpp"
 #include "../../compositor/src/surface.hpp"
@@ -31,6 +32,9 @@ constexpr std::uint8_t SC_T_MAKE     = 0x14;
 constexpr std::size_t ICON_SPAN = 56;
 void redraw(bool menu_open, compositor::Window* menu);
 void redraw_opening(bool menu_open, compositor::Window* menu);
+
+// The start menu window, so switching between windows can repaint the desktop.
+compositor::Window* g_menu_window = nullptr;
 
 // Which top-bar drop-down (menubar::FILE ...) is open, or menubar::NONE.
 int g_dropdown = menubar::NONE;
@@ -63,19 +67,26 @@ void launch_app(const char* app, bool& menu_open, compositor::Window& menu) {
         pointer::left_down = false; // Setup consumed the button events itself
     }
     else if (surface::graphics_available()) {
-        // Show the app on the taskbar for as long as it is open.
-        set_open_app(app);
-        const std::size_t screen_width = surface::pixel_width();
-        const std::size_t screen_height = surface::pixel_height();
-        const std::size_t bar_y = screen_height > 56 ? screen_height - 56 : 0;
-        for (int percent = 25; percent <= 100; percent += 25) {   // button grows in
-            set_open_progress(percent);
-            draw_bottom_bar();
-            surface::present_rect(0, bar_y, screen_width, screen_height - bar_y);
-            if (percent < 100) fx::delay_ms(18);
+        // An app stays on the bottom bar for as long as it is open, even when
+        // minimised. A new one gets its button first, growing in; one that is
+        // already open is just shown again.
+        const bool already_open = app_window_exists(app);
+        if (const char* window = open_app_window(app)) {
+            if (!already_open) {
+                set_open_app(window);
+                const std::size_t screen_width = surface::pixel_width();
+                const std::size_t screen_height = surface::pixel_height();
+                const std::size_t bar_y = screen_height > 56 ? screen_height - 56 : 0;
+                for (int percent = 25; percent <= 100; percent += 25) {   // button grows in
+                    set_open_progress(percent);
+                    draw_bottom_bar();
+                    surface::present_rect(0, bar_y, screen_width, screen_height - bar_y);
+                    if (percent < 100) fx::delay_ms(18);
+                }
+            }
+            run_graphical_app(app);
+            set_open_app(nullptr);
         }
-        run_graphical_app(app);
-        set_open_app(nullptr);
     }
     else Apps::launch(app);
     redraw(menu_open, &menu);
@@ -127,7 +138,7 @@ void redraw(bool menu_open, compositor::Window* menu) {
     paint_desktop(menu_open, menu);
     // Everything above landed in the back buffer; one present() flips the
     // finished frame out, so the user never sees a half-drawn desktop.
-    surface::present();
+    pointer::present();
 }
 
 // Like redraw(), but a menu that has just opened slides down instead of
@@ -148,7 +159,7 @@ void redraw_opening(bool menu_open, compositor::Window* menu) {
         start_menu_bounds(x, y, w, h);
         fx::slide_down(x, y, w + 10, h + 12);
     }
-    surface::present();                // settle the whole frame (hides any leftovers)
+    pointer::present();                // settle the whole frame (hides any leftovers)
 }
 
 } // namespace
@@ -163,14 +174,20 @@ void run() {
     pointer::enabled = true;
     pointer::center();
     pointer::install();
+    wm::set_screen(static_cast<int>(surface::pixel_width()), static_cast<int>(surface::pixel_height()));
     wifi_startup();
     draw_background();
     draw_top_bar();
     draw_bottom_bar();
-    surface::present();
+    pointer::present();
 
     bool menu_open = false;
     compositor::Window menu = make_start_menu(); // constructed once, reused
+    g_menu_window = &menu;
+    set_desktop_painter([](bool present) {
+        paint_desktop(false, g_menu_window);
+        if (present) pointer::present();
+    });
     if (surface::graphics_available() && install_shortcut_available()) {
         launch_app("setup", menu_open, menu);
         detect_installation();
@@ -183,6 +200,7 @@ void run() {
     while (true) {
         if (login_screen::relogin_requested()) {
             login_screen::clear_relogin_request();
+            wm::reset();                  // the next person must not find this one's windows open
             pointer::enabled = false;
             surface::set_present_hook(nullptr);
             input::set_mouse_sink(nullptr);
@@ -231,6 +249,8 @@ void run() {
                     g_dropdown = menubar::APPS;          // "N APPS": the apps list
                     menu_open = false;
                     redraw_opening(menu_open, &menu);
+                } else if (const int window = wm::dock_hit(click_x, click_y); window >= 0) {
+                    launch_app(wm::app_of(window), menu_open, menu);   // a window's bottom-bar button
                 } else if (menu_open) {
                     if (const char* app = app_for_pointer(
                             static_cast<std::size_t>(click_x),

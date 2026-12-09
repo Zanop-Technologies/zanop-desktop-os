@@ -9,6 +9,7 @@
 #include "note_format.hpp"
 #include "fx.hpp"
 #include "scrollbar.hpp"
+#include "windows.hpp"
 #include "wifi.hpp"
 #include "notes_files.hpp"
 #include "clipboard.hpp"
@@ -30,6 +31,8 @@ constexpr Color INK{29, 48, 58};
 constexpr Color MUTED{103, 126, 136};
 constexpr Color TEAL{83, 220, 206};
 constexpr Color CORAL{226, 106, 94};
+constexpr Color AMBER{240, 184, 84};
+constexpr Color GREEN{104, 196, 124};
 
 std::uint8_t read_rtc(std::uint8_t reg) {
     __asm__ volatile("outb %0, %1" : : "a"(reg), "Nd"(static_cast<std::uint16_t>(0x70)));
@@ -111,22 +114,127 @@ bool in_rect(int px, int py, std::size_t x, std::size_t y, std::size_t w, std::s
 bool g_menu_limited = false;
 std::size_t g_menu_left = 0, g_menu_top = 0, g_menu_right = 0, g_menu_bottom = 0;
 
-AppFrame draw_frame(const char* title, const char* subtitle, bool dark_theme = false) {
-    const std::size_t screen_width = surface::pixel_width();
-    const std::size_t screen_height = surface::pixel_height();
-    const std::size_t width = screen_width > 700 ? 640
-        : (screen_width > 48 ? screen_width - 48 : screen_width);
-    const std::size_t height = screen_height > 520 ? 440
-        : (screen_height > 112 ? screen_height - 112 : screen_height);
-    AppFrame frame{(screen_width - width) / 2, (screen_height - height) / 2, width, height};
-    g_menu_limited = true;
-    g_menu_left = frame.x;
-    g_menu_top = frame.y;
-    g_menu_right = frame.x + frame.width;
-    g_menu_bottom = frame.y + frame.height;
-    fx::clear();                                   // a fresh screen: re-register what is clickable
-    fx::add(frame.x + frame.width - 46, frame.y + 8, 40, 40);   // close square
+// The apps are laid out for a window of 640 by 440. In a smaller window the
+// rest of the content would hang out over the desktop, so what lies outside the
+// window (but inside that 640 by 440 area) is kept before the app draws and put
+// back just before the screen is flipped. The same is done for the bottom bar
+// when a window hangs over it, so the bar's buttons are never covered.
+constexpr int OVERFLOW_W = 640, OVERFLOW_H = 440;
+constexpr std::size_t BAR_PIXELS = 2560 * 96;
+std::uint32_t g_ring[OVERFLOW_W * OVERFLOW_H];
+std::uint32_t g_bar[BAR_PIXELS];
+bool g_ring_valid = false;                                        // the area around a small window is kept
+bool g_bar_valid = false;                                         // the bottom bar is kept
+int g_ring_slot = -1;
+int g_ring_x = 0, g_ring_y = 0, g_ring_w = 0, g_ring_h = 0;       // the area kept (on the screen)
+int g_ring_fx = 0, g_ring_fy = 0, g_ring_fw = 0, g_ring_fh = 0;   // the window (may reach past the screen)
+int g_bar_y = 0, g_bar_w = 0;
 
+void ring_capture(int fx0, int fy0, int fw, int fh) {
+    g_ring_valid = false;
+    g_bar_valid = false;
+    const int sw = static_cast<int>(surface::pixel_width());
+    const int sh = static_cast<int>(surface::pixel_height());
+    g_ring_fx = fx0; g_ring_fy = fy0; g_ring_fw = fw; g_ring_fh = fh;
+    g_ring_slot = wm::cur;
+    g_bar_y = sh - wm::BOTTOM_BAR_H;
+    g_bar_w = sw;
+    if (fy0 + fh > g_bar_y && static_cast<std::size_t>(sw) * static_cast<std::size_t>(wm::BOTTOM_BAR_H) <= BAR_PIXELS) {
+        surface::read_pixels(0, static_cast<std::size_t>(g_bar_y), static_cast<std::size_t>(sw),
+                             static_cast<std::size_t>(wm::BOTTOM_BAR_H), g_bar, static_cast<std::size_t>(sw));
+        g_bar_valid = true;
+    }
+    if (fw >= OVERFLOW_W && fh >= OVERFLOW_H) return;
+    g_ring_x = fx0 < 0 ? 0 : fx0;
+    g_ring_y = fy0 < 0 ? 0 : fy0;
+    const int x1 = fx0 + OVERFLOW_W > sw ? sw : fx0 + OVERFLOW_W;
+    const int y1 = fy0 + OVERFLOW_H > sh ? sh : fy0 + OVERFLOW_H;
+    g_ring_w = x1 - g_ring_x;
+    g_ring_h = y1 - g_ring_y;
+    if (g_ring_w <= 0 || g_ring_h <= 0) return;
+    surface::read_pixels(static_cast<std::size_t>(g_ring_x), static_cast<std::size_t>(g_ring_y),
+                         static_cast<std::size_t>(g_ring_w), static_cast<std::size_t>(g_ring_h),
+                         g_ring, OVERFLOW_W);
+    g_ring_valid = true;
+}
+
+void ring_apply() {
+    if ((!g_ring_valid && !g_bar_valid) || wm::cur < 0 || wm::cur != g_ring_slot) return;
+    const wm::Frame now = wm::slots[wm::cur].frame;
+    if (now.x != g_ring_fx || now.y != g_ring_fy || now.w != g_ring_fw || now.h != g_ring_fh) return;
+    if (g_ring_valid) {
+        const int right = g_ring_fx + g_ring_fw, bottom = g_ring_fy + g_ring_fh;      // the window's edges
+        const int box_r = g_ring_x + g_ring_w, box_b = g_ring_y + g_ring_h;
+        if (right < box_r) {                                       // what lies right of the window
+            const int x0 = right > g_ring_x ? right : g_ring_x;
+            surface::write_pixels(static_cast<std::size_t>(x0), static_cast<std::size_t>(g_ring_y),
+                                  static_cast<std::size_t>(box_r - x0), static_cast<std::size_t>(g_ring_h),
+                                  g_ring + (x0 - g_ring_x), OVERFLOW_W);
+        }
+        if (bottom < box_b) {                                      // and what lies below it
+            const int y0 = bottom > g_ring_y ? bottom : g_ring_y;
+            const int x1 = right < box_r ? right : box_r;
+            if (x1 > g_ring_x)
+                surface::write_pixels(static_cast<std::size_t>(g_ring_x), static_cast<std::size_t>(y0),
+                                      static_cast<std::size_t>(x1 - g_ring_x), static_cast<std::size_t>(box_b - y0),
+                                      g_ring + (y0 - g_ring_y) * OVERFLOW_W, OVERFLOW_W);
+        }
+        // the window's shadow is part of it
+        const surface::Color shadow{7, 16, 25};
+        surface::fill_pixel_rect(static_cast<std::size_t>(g_ring_fx + g_ring_fw), static_cast<std::size_t>(g_ring_fy + 10),
+                                 9, static_cast<std::size_t>(g_ring_fh), shadow);
+        surface::fill_pixel_rect(static_cast<std::size_t>(g_ring_fx + 9), static_cast<std::size_t>(g_ring_fy + g_ring_fh),
+                                 static_cast<std::size_t>(g_ring_fw), 10, shadow);
+    }
+    if (g_bar_valid)                                               // the bottom bar stays on top of the window
+        surface::write_pixels(0, static_cast<std::size_t>(g_bar_y), static_cast<std::size_t>(g_bar_w),
+                              static_cast<std::size_t>(wm::BOTTOM_BAR_H), g_bar, static_cast<std::size_t>(g_bar_w));
+}
+
+AppFrame draw_frame(const char* title, const char* subtitle, bool dark_theme = false) {
+    // Where the window is (centred until it is moved), and how big (see windows.hpp).
+    const wm::Frame place = wm::current_frame();
+    AppFrame frame{static_cast<std::size_t>(place.x), static_cast<std::size_t>(place.y),
+                   static_cast<std::size_t>(place.w), static_cast<std::size_t>(place.h)};
+    const bool maximised = wm::cur >= 0 && wm::slots[wm::cur].maximised;
+    g_menu_limited = true;
+    {   // pop-up menus stay on the part of the window that is on the screen
+        const int menu_sw = static_cast<int>(surface::pixel_width());
+        const int menu_sh = static_cast<int>(surface::pixel_height());
+        g_menu_left = place.x > 0 ? static_cast<std::size_t>(place.x) : 0;
+        g_menu_top = static_cast<std::size_t>(place.y);
+        g_menu_right = static_cast<std::size_t>(place.x + place.w < menu_sw ? place.x + place.w : menu_sw);
+        g_menu_bottom = static_cast<std::size_t>(place.y + place.h < menu_sh ? place.y + place.h : menu_sh);
+    }
+    wm::set_frame({static_cast<int>(frame.x), static_cast<int>(frame.y),
+                   static_cast<int>(frame.width), static_cast<int>(frame.height)});
+    if (wm::cur >= 0 && !maximised)
+        ring_capture(static_cast<int>(frame.x), static_cast<int>(frame.y),
+                     static_cast<int>(frame.width), static_cast<int>(frame.height));
+    else g_ring_valid = false;
+    fx::clear();                                   // a fresh screen: re-register what is clickable
+    if (frame.width > 100 && !maximised)           // the title bar drags the window
+        fx::add_shape(frame.x, frame.y, frame.width - 98, wm::TITLE_H, fx::Shape::grab);
+    fx::add(frame.x + frame.width - 46, frame.y + 8, 40, 40);   // close square
+    if (frame.width >= 120) {
+        fx::add(frame.x + frame.width - 72, frame.y + 8, 26, 40);   // maximise square (see windows.hpp)
+        fx::add(frame.x + frame.width - 98, frame.y + 8, 26, 40);   // minimise square
+    }
+    for (int k = 0; k < wm::open_count(); ++k) {   // the windows' buttons on the bottom bar
+        const wm::Frame b = wm::dock_button(k);
+        fx::add(b.x, b.y, b.w, b.h);
+    }
+
+    if (!maximised && frame.width >= 120 && frame.height >= 120) {   // edges and corners resize (see windows.hpp)
+        const std::size_t o = wm::GRIP_OUT, i = wm::GRIP_IN;
+        const std::size_t gx = frame.x - o;                      // (may be "below" 0: regions are signed)
+        const std::size_t gy = frame.y - o;
+        fx::add_shape(gx, gy, o + i, frame.height + 2 * o, fx::Shape::resize);
+        fx::add_shape(frame.x + frame.width - i, gy, o + i, frame.height + 2 * o, fx::Shape::resize);
+        fx::add_shape(gx, gy, frame.width + 2 * o, o + i, fx::Shape::resize);
+        fx::add_shape(gx, frame.y + frame.height - i, frame.width + 2 * o, o + i, fx::Shape::resize);
+    }
+    if (g_ring_valid) fx::set_clip(frame.x, frame.y, frame.width, frame.height);   // cut-off content is not clickable
     surface::fill_pixel_rect(frame.x + 9, frame.y + 10, frame.width, frame.height, {7, 16, 25});
     surface::fill_pixel_rect(frame.x, frame.y, frame.width, frame.height, dark_theme ? DARK : PANEL);
     surface::fill_pixel_rect(frame.x, frame.y, frame.width, 58, DARK);
@@ -134,6 +242,23 @@ AppFrame draw_frame(const char* title, const char* subtitle, bool dark_theme = f
     surface::draw_text(frame.x + 24, frame.y + 18, title, {238, 245, 248}, 2);
     surface::draw_text(frame.x + 24, frame.y + 76, subtitle, dark_theme ? Color{172, 188, 198} : MUTED, 1);
     surface::fill_pixel_rect(frame.x + frame.width - 36, frame.y + 20, 14, 14, CORAL);
+    if (frame.width >= 120) {
+        // Minimise: amber square with a dash. Maximise: green square with a
+        // box, or two boxes (restore) when the window is already maximised.
+        surface::fill_pixel_rect(frame.x + frame.width - 88, frame.y + 20, 14, 14, AMBER);
+        surface::fill_pixel_rect(frame.x + frame.width - 85, frame.y + 30, 8, 2, DARK);
+        const std::size_t gx = frame.x + frame.width - 62, gy = frame.y + 20;
+        surface::fill_pixel_rect(gx, gy, 14, 14, GREEN);
+        if (!maximised) {
+            surface::fill_pixel_rect(gx + 3, gy + 3, 8, 8, DARK);
+            surface::fill_pixel_rect(gx + 5, gy + 5, 4, 4, GREEN);
+        } else {
+            surface::fill_pixel_rect(gx + 5, gy + 2, 7, 7, DARK);
+            surface::fill_pixel_rect(gx + 7, gy + 4, 3, 3, GREEN);
+            surface::fill_pixel_rect(gx + 2, gy + 5, 7, 7, DARK);
+            surface::fill_pixel_rect(gx + 4, gy + 7, 3, 3, GREEN);
+        }
+    }
     surface::draw_text(frame.x + 24, frame.y + frame.height - 25,
                        "ESC BACK", dark_theme ? Color{172, 188, 198} : MUTED, 1);
     // No flip here: the caller paints its content on top and flips once with
@@ -147,7 +272,7 @@ AppFrame draw_frame(const char* title, const char* subtitle, bool dark_theme = f
 // onto the display (see fx.hpp), and a highlight left on the desktop icon that
 // opened the app would stay behind if only the window area were redrawn.
 void present_frame(const AppFrame&) {
-    surface::present();
+    pointer::present();
 }
 
 // Like input::read_scancode(), but key releases are swallowed. A release changes
@@ -331,7 +456,7 @@ void draw_clock() {
                            "Z OR CLICK TIME ZONE TO PICK A ZONE", INK, 1);
         surface::draw_text(frame.x + 90, frame.y + 384,
                            "USE + / - TO FINE TUNE BY 15 MINUTES", INK, 1);
-        surface::present();
+        pointer::present();
     };
     draw_chrome();
     std::uint8_t previous_second = 0xFF;
@@ -363,11 +488,16 @@ void draw_clock() {
             surface::fill_pixel_rect(frame.x + 32, frame.y + 310, frame.width - 64, 18, PANEL);
             surface::draw_text(frame.x + 32, frame.y + 310, clock_config_status, MUTED, 1);
             previous_second = second;
-            surface::present();
+            pointer::present();
         }
 
         auto code = wait_for_input(300000);
         if (code && (*code == 0x01 || is_close_click(frame, *code))) return;
+        if (code && *code == input::SC_REDRAW) {     // the window moved or changed size
+            draw_chrome();
+            previous_second = 0xFF;
+            continue;
+        }
         if (code) {
             auto key = input::scancode_to_ascii(*code);
             const bool zone_button = *code == input::SC_MOUSE_CLICK &&
@@ -1748,13 +1878,18 @@ void draw_snake() {
     constexpr std::size_t cell = 18;
     constexpr std::size_t board_width = columns * cell;
     constexpr std::size_t board_height = rows * cell;
-    const std::size_t board_x = frame.x + (frame.width - board_width) / 2;
-    const std::size_t board_y = frame.y + 112;
-    const std::size_t score_x = frame.x + 34;
-    const std::size_t score_y = frame.y + 390;
-    // On-screen controls: LEFT UP DOWN RIGHT and RESTART along the bottom edge.
-    const std::size_t pad_y = frame.y + frame.height - 56;
-    const std::size_t pad_x = frame.x + frame.width - 28 - (4 * 64 + 4 * 6 + 84);
+    // Where things go in the window; worked out again if the window moves.
+    std::size_t board_x = 0, board_y = 0, score_x = 0, score_y = 0, pad_y = 0, pad_x = 0;
+    auto layout = [&]() {
+        board_x = frame.x + (frame.width - board_width) / 2;
+        board_y = frame.y + 112;
+        score_x = frame.x + 34;
+        score_y = frame.y + 390;
+        // On-screen controls: LEFT UP DOWN RIGHT and RESTART along the bottom edge.
+        pad_y = frame.y + frame.height - 56;
+        pad_x = frame.x + frame.width - 28 - (4 * 64 + 4 * 6 + 84);
+    };
+    layout();
     struct PadButton { const char* label; char key; std::size_t width; };
     const PadButton pad[5] = {{"LEFT", 'a', 64}, {"UP", 'w', 64}, {"DOWN", 's', 64},
                               {"RIGHT", 'd', 64}, {"RESTART", 'r', 84}};
@@ -1801,11 +1936,20 @@ void draw_snake() {
     draw_board();
     draw_score();
     draw_pad();
-    surface::present();
+    pointer::present();
     while (true) {
 
         auto code = wait_for_input(700000);
         if (code && (*code == 0x01 || is_close_click(frame, *code))) return;
+        if (code && *code == input::SC_REDRAW) {         // the window moved or changed size
+            frame = draw_frame("SNAKE", "W A S D OR THE BUTTONS - R RESTART");
+            layout();
+            draw_board();
+            draw_score();
+            draw_pad();
+            pointer::present();
+            continue;
+        }
 
         if (game_over) {
             if (code) {
@@ -1822,7 +1966,7 @@ void draw_snake() {
                     game_over = false;
                     draw_board();
                     draw_score();
-                    surface::present();
+                    pointer::present();
                 }
             }
             continue;
@@ -1843,7 +1987,7 @@ void draw_snake() {
                     score = 0;
                     draw_board();
                     draw_score();
-                    surface::present();
+                    pointer::present();
                     continue;
                 }
                 if ((*character == 'w' || *character == 'W') && direction_y != 1) {
@@ -1870,7 +2014,7 @@ void draw_snake() {
             surface::fill_pixel_rect(board_x + 74, board_y + 96, board_width - 148, 64, DARK);
             surface::draw_text(board_x + 111, board_y + 122, "GAME OVER - R TO RESTART",
                                {238, 245, 248}, 1);
-            surface::present();
+            pointer::present();
             continue;
         }
 
@@ -1895,7 +2039,7 @@ void draw_snake() {
                                  cell - 3, cell - 3, TEAL);
         // The board is fully repainted before this point (draw_board() or the
         // incremental erase/shift above), so one flip publishes the move.
-        surface::present();
+        pointer::present();
         if (ate) {
             surface::fill_pixel_rect(board_x + food.x * cell + 4,
                                      board_y + food.y * cell + 4,
@@ -1911,7 +2055,7 @@ void draw_snake() {
         }
         if (ate) {
             draw_score();
-            surface::present();
+            pointer::present();
         }
     }
 }
@@ -2407,7 +2551,7 @@ void draw_file_manager() {
             }
             scancode = input::read_scancode();
             if (scancode == input::SC_MOUSE_CLICK || scancode == input::SC_MOUSE_RIGHT ||
-                scancode == 0x01 ||
+                scancode == 0x01 || scancode == input::SC_REDRAW ||
                 scancode == input::SC_WHEEL_UP || scancode == input::SC_WHEEL_DOWN) break;
             if (auto arrow = input::decode_arrow_key(scancode)) {
                 // Up/Down move the selection like W/S. Left goes up a folder
@@ -3301,6 +3445,11 @@ void draw_terminal() {
     while (true) {
         const std::uint8_t scancode = input::read_scancode();
         if (scancode == 0x01 || is_close_click(frame, scancode)) break; // ESC or close square
+        if (scancode == input::SC_REDRAW) {              // the window moved or changed size
+            frame = draw_frame("TERMINAL", "ECMXS - TYPE HLP FOR COMMANDS", true);
+            term_draw(frame, input_text, prompt);
+            continue;
+        }
         // Scroll back through the output: mouse wheel (3 rows), Up/Down arrows
         // (1 row), or a click on the scrollbar. Typing returns to the bottom.
         if (scancode == input::SC_WHEEL_UP || scancode == input::SC_WHEEL_DOWN) {
@@ -3502,7 +3651,303 @@ void draw_about() {
     }
 }
 
-void run_graphical_app(const char* name) {
+// -- windows: apps that stay open (see windows.hpp) -------------------------------
+namespace {
+
+const char* const APP_NAMES[] = {"wifi", "about", "clock", "calc", "notes",
+                                 "files", "settings", "snake", "terminal"};
+
+// The one name for an app however it was launched ("notes", "n"...), or nullptr.
+const char* canonical_app(const char* n) {
+    int index = -1;
+    if (n[0] == 'w') index = 0;
+    else if (n[0] == 'a') index = 1;
+    else if (n[0] == 'c' && n[1] == 'l') index = 2;
+    else if (n[0] == 'c') index = 3;
+    else if (n[0] == 'n') index = 4;
+    else if (n[0] == 'f') index = 5;
+    else if (n[0] == 's' && n[1] == 'e') index = 6;
+    else if (n[0] == 's') index = 7;
+    else if (n[0] == 't') index = 8;
+    return index < 0 ? nullptr : APP_NAMES[index];
+}
+
+// What a minimised window leaves behind: its pixels (the window and its shadow)
+// and the clickable areas it had, so showing it again needs no redraw from the
+// app -- which, waiting for a key, would not redraw until one arrived.
+constexpr std::size_t SNAP_PIXELS = 650 * 452;
+struct SavedWindow {
+    int x, y, w, h;
+    bool valid;
+    std::size_t hot_count;
+    fx::Rect hot[fx::MAX_HOT];
+};
+std::uint32_t g_snapshot[wm::MAX_WINDOWS][SNAP_PIXELS];
+SavedWindow g_saved[wm::MAX_WINDOWS];
+void (*g_paint_desktop)(bool present) = nullptr;
+
+void save_window(int slot) {
+    SavedWindow& saved = g_saved[slot];
+    const wm::Frame f = wm::slots[slot].frame;
+    const int sw = static_cast<int>(surface::pixel_width());
+    const int sh = static_cast<int>(surface::pixel_height());
+    const int x0 = f.x < 0 ? 0 : f.x, y0 = f.y < 0 ? 0 : f.y;                 // only what is on the screen
+    const int x1 = f.x + f.w + 10 > sw ? sw : f.x + f.w + 10;                 // the shadow reaches 10px out
+    const int y1 = f.y + f.h + 11 > sh ? sh : f.y + f.h + 11;
+    saved.x = x0;
+    saved.y = y0;
+    saved.w = x1 - x0;
+    saved.h = y1 - y0;
+    saved.valid = f.w > 0 && saved.w > 0 && saved.h > 0 &&
+                  static_cast<std::size_t>(saved.w) * static_cast<std::size_t>(saved.h) <= SNAP_PIXELS;
+    if (saved.valid)
+        surface::read_pixels(static_cast<std::size_t>(saved.x), static_cast<std::size_t>(saved.y),
+                             static_cast<std::size_t>(saved.w), static_cast<std::size_t>(saved.h),
+                             g_snapshot[slot], static_cast<std::size_t>(saved.w));
+    saved.hot_count = fx::hot_count;
+    for (std::size_t i = 0; i < fx::hot_count; ++i) saved.hot[i] = fx::hot[i];
+}
+
+// Draws the saved picture of a window with its top-left corner at (px, py),
+// clipped to the screen.
+void blit_snapshot(int slot, int px, int py) {
+    const SavedWindow& saved = g_saved[slot];
+    const int sw = static_cast<int>(surface::pixel_width());
+    const int sh = static_cast<int>(surface::pixel_height());
+    const int x0 = px < 0 ? 0 : px, y0 = py < 0 ? 0 : py;
+    const int x1 = px + saved.w > sw ? sw : px + saved.w;
+    const int y1 = py + saved.h > sh ? sh : py + saved.h;
+    if (x1 <= x0 || y1 <= y0) return;
+    surface::write_pixels(static_cast<std::size_t>(x0), static_cast<std::size_t>(y0),
+                          static_cast<std::size_t>(x1 - x0), static_cast<std::size_t>(y1 - y0),
+                          g_snapshot[slot] + static_cast<std::size_t>(y0 - py) * static_cast<std::size_t>(saved.w) +
+                              static_cast<std::size_t>(x0 - px),
+                          static_cast<std::size_t>(saved.w));
+}
+
+// Puts a minimised window back on screen exactly as it was left.
+void restore_window(int slot) {
+    const SavedWindow& saved = g_saved[slot];
+    if (g_paint_desktop) g_paint_desktop(false);                // wipes whatever window was showing
+    if (saved.valid) blit_snapshot(slot, saved.x, saved.y);
+    fx::hot_count = saved.hot_count;
+    for (std::size_t i = 0; i < saved.hot_count; ++i) fx::hot[i] = saved.hot[i];
+    pointer::present();
+    if (!saved.valid) input::request_redraw();                  // too big to keep: the app redraws itself
+}
+
+// Runs on the app's own stack: hides the window, then waits to be shown again.
+void minimise_current(int target) {
+    save_window(wm::cur);
+    wm::minimise(target);
+}
+
+// Dragging the title bar: the window follows the pointer (a picture of it is
+// moved over the repainted desktop), then the app redraws itself in the new place.
+// Clicking the title bar twice quickly maximises or restores instead.
+unsigned long long g_last_title_click = 0;
+
+// The desktop without the window, kept while one is dragged so each step only
+// repairs and redraws the two window-sized patches that changed, instead of
+// repainting the whole desktop and copying the whole screen.
+constexpr std::size_t DRAG_BG_PIXELS = 1600 * 900;
+std::uint32_t g_drag_bg[DRAG_BG_PIXELS];
+
+// Puts the saved desktop back over a patch of the screen.
+void restore_background(int x, int y, int w, int h) {
+    const int sw = static_cast<int>(surface::pixel_width());
+    const int sh = static_cast<int>(surface::pixel_height());
+    const int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    const int x1 = x + w > sw ? sw : x + w, y1 = y + h > sh ? sh : y + h;
+    if (x1 <= x0 || y1 <= y0) return;
+    surface::write_pixels(static_cast<std::size_t>(x0), static_cast<std::size_t>(y0),
+                          static_cast<std::size_t>(x1 - x0), static_cast<std::size_t>(y1 - y0),
+                          g_drag_bg + static_cast<std::size_t>(y0) * static_cast<std::size_t>(sw) + x0,
+                          static_cast<std::size_t>(sw));
+}
+
+// Only the part of the window's old place that the window no longer covers
+// needs the desktop back; the rest is painted over by the window itself.
+void restore_exposed(int ox, int oy, int nx, int ny, int w, int h) {
+    const int ax = ox > nx ? ox : nx, ay = oy > ny ? oy : ny;
+    const int bx = (ox < nx ? ox : nx) + w, by = (oy < ny ? oy : ny) + h;
+    if (ax >= bx || ay >= by) { restore_background(ox, oy, w, h); return; }   // no overlap
+    if (ny > oy) restore_background(ox, oy, w, ny - oy);
+    else if (ny < oy) restore_background(ox, ny + h, w, oy - ny);
+    const int rows = h - (oy > ny ? oy - ny : ny - oy);
+    if (nx > ox) restore_background(ox, ay, nx - ox, rows);
+    else if (nx < ox) restore_background(nx + w, ay, ox - nx, rows);
+}
+
+// While a window is dragged or resized the clickable areas of the app under
+// the pointer are stale, and hovering over them fades highlights in and out
+// (each fade waits a few milliseconds), which made every move slow. They are
+// switched off until the app redraws itself.
+void freeze_highlights() {
+    fx::hot_count = 0;
+    fx::cur = -1;
+}
+
+void thaw_highlights(const SavedWindow& saved) {
+    fx::hot_count = saved.hot_count;
+    for (std::size_t i = 0; i < saved.hot_count; ++i) fx::hot[i] = saved.hot[i];
+}
+
+// The window's outline, 3 pixels wide, on the cached screen.
+void draw_outline(const wm::Frame& r) {
+    const surface::Color teal{83, 220, 206};
+    // each edge is a rectangle; the parts past the screen edge are cut off
+    const wm::Frame edges[4] = {{r.x, r.y, r.w, 3}, {r.x, r.y + r.h - 3, r.w, 3},
+                                {r.x, r.y, 3, r.h}, {r.x + r.w - 3, r.y, 3, r.h}};
+    const int sw = static_cast<int>(surface::pixel_width());
+    const int sh = static_cast<int>(surface::pixel_height());
+    for (const wm::Frame& e : edges) {
+        const int x0 = e.x < 0 ? 0 : e.x, y0 = e.y < 0 ? 0 : e.y;
+        const int x1 = e.x + e.w > sw ? sw : e.x + e.w, y1 = e.y + e.h > sh ? sh : e.y + e.h;
+        if (x1 > x0 && y1 > y0)
+            surface::fill_pixel_rect(static_cast<std::size_t>(x0), static_cast<std::size_t>(y0),
+                                     static_cast<std::size_t>(x1 - x0), static_cast<std::size_t>(y1 - y0), teal);
+    }
+}
+
+void erase_outline(const wm::Frame& r) {
+    restore_background(r.x, r.y, r.w, 3);
+    restore_background(r.x, r.y + r.h - 3, r.w, 3);
+    restore_background(r.x, r.y, 3, r.h);
+    restore_background(r.x + r.w - 3, r.y, 3, r.h);
+}
+
+// Moves (edges == 0) or resizes (the edges that were grabbed) a window by
+// dragging an outline of it over the screen; the app redraws itself at its
+// new place and size once the button is let go. Used for resizing, and for
+// moving windows too big to keep a picture of.
+void outline_drag(int edges) {
+    const int slot = wm::cur;
+    const wm::Frame start = wm::slots[slot].frame;
+    const int press_x = pointer::cursor_x, press_y = pointer::cursor_y;
+    const int screen_w = static_cast<int>(surface::pixel_width());
+    const int screen_h = static_cast<int>(surface::pixel_height());
+    const bool cached = static_cast<std::size_t>(screen_w) * static_cast<std::size_t>(screen_h) <= DRAG_BG_PIXELS;
+    if (cached)
+        surface::read_pixels(0, 0, static_cast<std::size_t>(screen_w), static_cast<std::size_t>(screen_h),
+                             g_drag_bg, static_cast<std::size_t>(screen_w));
+    SavedWindow kept{};
+    kept.hot_count = fx::hot_count;
+    for (std::size_t i = 0; i < fx::hot_count; ++i) kept.hot[i] = fx::hot[i];
+    freeze_highlights();
+    wm::Frame last = start;
+    bool moved = false;
+    while (pointer::left_down) {
+        (void)input::try_read_scancode();                       // keeps the pointer moving
+        const int dx = pointer::cursor_x - press_x, dy = pointer::cursor_y - press_y;
+        wm::Frame f = start;
+        if (edges == 0) { f.x += dx; f.y += dy; f = wm::clamp_frame(f); }
+        else f = wm::resized(start, edges, dx, dy);
+        if (f.x == last.x && f.y == last.y && f.w == last.w && f.h == last.h) continue;
+        if (cached) {
+            erase_outline(last);
+            draw_outline(f);
+            const int x0 = (last.x < f.x ? last.x : f.x) < 0 ? 0 : (last.x < f.x ? last.x : f.x);
+            const int y0 = (last.y < f.y ? last.y : f.y) < 0 ? 0 : (last.y < f.y ? last.y : f.y);
+            const int x1 = (last.x + last.w > f.x + f.w ? last.x + last.w : f.x + f.w);
+            const int y1 = (last.y + last.h > f.y + f.h ? last.y + last.h : f.y + f.h);
+            surface::present_rect(x0, y0, (x1 > screen_w ? screen_w : x1) - x0,
+                                  (y1 > screen_h ? screen_h : y1) - y0);
+        }
+        last = f;
+        moved = true;
+    }
+    if (!moved) { thaw_highlights(kept); if (cached) { erase_outline(last); } return; }
+    wm::set_normal(slot, last);
+    wm::slots[slot].frame = wm::frame_of(slot);
+    if (g_paint_desktop) g_paint_desktop(false);
+    input::request_redraw();
+}
+
+void drag_current() {
+    const int slot = wm::cur;
+    if (fx::ticks_per_ms == 0) fx::calibrate();
+    const unsigned long long now = fx::rdtsc();
+    if (g_last_title_click != 0 && now - g_last_title_click < 400ull * fx::ticks_per_ms) {
+        g_last_title_click = 0;
+        while (pointer::left_down) (void)input::try_read_scancode();
+        wm::toggle_maximise(slot);
+        if (g_paint_desktop) g_paint_desktop(false);
+        input::request_redraw();
+        return;
+    }
+    g_last_title_click = now;
+    save_window(slot);
+    const SavedWindow& saved = g_saved[slot];
+    const int screen_w = static_cast<int>(surface::pixel_width());
+    const int screen_h = static_cast<int>(surface::pixel_height());
+    // A picture of the window is only complete (and the bottom bar uncovered) when the
+    // whole window lies on the screen above the bottom bar; otherwise it moves as an outline.
+    const wm::Frame at = wm::slots[slot].frame;
+    const bool whole = at.x >= 0 && at.x + at.w <= screen_w && at.y + at.h <= screen_h - wm::BOTTOM_BAR_H;
+    const bool fast = whole && saved.valid && g_paint_desktop != nullptr &&
+                      static_cast<std::size_t>(screen_w) * static_cast<std::size_t>(screen_h) <= DRAG_BG_PIXELS;
+    if (!fast) { outline_drag(0); return; }                      // too big to keep a picture of
+    const wm::Frame start = wm::slots[slot].frame;
+    const int press_x = pointer::cursor_x, press_y = pointer::cursor_y;
+    int last_x = start.x, last_y = start.y;
+    bool moved = false;
+    bool have_background = false;
+    freeze_highlights();
+    while (pointer::left_down) {
+        (void)input::try_read_scancode();                       // keeps the pointer moving
+        const int dx = pointer::cursor_x - press_x, dy = pointer::cursor_y - press_y;
+        if (!moved && dx > -4 && dx < 4 && dy > -4 && dy < 4) continue;
+        wm::move_to(slot, start.x + dx, start.y + dy);
+        const wm::Frame f = wm::frame_of(slot);
+        if (moved && f.x == last_x && f.y == last_y) continue;
+        moved = true;
+        if (!have_background) {                                  // once, when the drag really starts
+            g_paint_desktop(false);
+            surface::read_pixels(0, 0, static_cast<std::size_t>(screen_w), static_cast<std::size_t>(screen_h),
+                                 g_drag_bg, static_cast<std::size_t>(screen_w));
+            have_background = true;
+        } else {
+            restore_exposed(last_x, last_y, f.x, f.y, saved.w, saved.h);
+        }
+        blit_snapshot(slot, f.x, f.y);
+        const int x0 = (last_x < f.x ? last_x : f.x) < 0 ? 0 : (last_x < f.x ? last_x : f.x);
+        const int y0 = (last_y < f.y ? last_y : f.y) < 0 ? 0 : (last_y < f.y ? last_y : f.y);
+        const int x1 = (last_x > f.x ? last_x : f.x) + saved.w;
+        const int y1 = (last_y > f.y ? last_y : f.y) + saved.h;
+        surface::present_rect(x0, y0, (x1 > screen_w ? screen_w : x1) - x0,
+                              (y1 > screen_h ? screen_h : y1) - y0);
+        last_x = f.x;
+        last_y = f.y;
+    }
+    if (moved) {
+        g_last_title_click = 0;
+        wm::slots[slot].frame = wm::frame_of(slot);
+        input::request_redraw();
+    } else {
+        thaw_highlights(saved);
+    }
+}
+
+// A click on the title bar buttons, the title bar, an edge or the bottom bar.
+void window_action(int action) {
+    if (action == wm::MAXIMISE) {
+        wm::toggle_maximise(wm::cur);
+        if (g_paint_desktop) g_paint_desktop(false);
+        input::request_redraw();
+    } else if (action == wm::DRAG) {
+        drag_current();
+    } else if (action == wm::SWALLOW) {
+        // a click on content that a small window cuts off: nothing to do
+    } else if (action <= wm::RESIZE - 1) {
+        outline_drag(wm::RESIZE - action);
+    } else {
+        minimise_current(action == wm::MINIMISE ? -1 : action);
+    }
+}
+
+// The app itself, on its own stack. Returns when the app is closed.
+void run_app_body(const char* name) {
     if (name[0] == 'w') draw_wifi();
     else if (name[0] == 'a') draw_about();
     else if (name[0] == 'c' && name[1] == 'l') draw_clock();
@@ -3512,6 +3957,48 @@ void run_graphical_app(const char* name) {
     else if (name[0] == 's' && name[1] == 'e') draw_settings();
     else if (name[0] == 's') draw_snake();
     else if (name[0] == 't') draw_terminal();
+}
+
+} // namespace
+
+void set_desktop_painter(void (*paint)(bool present)) {
+    g_paint_desktop = paint;
+    pointer::before_flip = ring_apply;
+}
+
+bool app_window_exists(const char* name) {
+    const char* app = canonical_app(name);
+    return app != nullptr && wm::find(app) >= 0;
+}
+
+const char* open_app_window(const char* name) {
+    const char* app = canonical_app(name);
+    if (app == nullptr || wm::open(app) < 0) return nullptr;
+    return app;
+}
+
+// Shows the app (starting it, or bringing it back if it was minimised) and
+// keeps running windows until none is showing: a minimised window returns to
+// the desktop, switching to another window shows that one, closing ends it.
+void run_graphical_app(const char* name) {
+    const char* app = open_app_window(name);
+    if (app == nullptr) return;
+    wm::runner = run_app_body;
+    wm::action_hook = window_action;
+    wm::set_screen(static_cast<int>(surface::pixel_width()), static_cast<int>(surface::pixel_height()));
+    int slot = wm::find(app);
+    while (slot >= 0) {
+        if (wm::state_of(slot) == wm::State::Minimised) {
+            wm::slots[slot].state = wm::State::Active;          // so the bottom bar paints it active
+            restore_window(slot);
+        }
+        if (wm::resume(slot) == wm::Outcome::Finished) {
+            if (login_screen::relogin_requested()) wm::reset(); // signing out closes every window
+            slot = -1;
+        } else {
+            slot = wm::take_request();
+        }
+    }
 }
 
 } // namespace desktop_shell
@@ -3766,7 +4253,7 @@ void desktop_show_notice() {
     const std::size_t width = text_length(message) * 6 + 24;
     surface::fill_pixel_rect(232, 56, width, 26, error ? Color{250, 226, 220} : Color{222, 240, 230});
     surface::draw_text(244, 65, message, error ? CORAL : TEAL, 1);
-    surface::present();
+    pointer::present();
     fx::delay_ms(1300);
 }
 

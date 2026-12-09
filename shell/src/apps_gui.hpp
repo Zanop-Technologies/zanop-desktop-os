@@ -3,6 +3,16 @@
 namespace desktop_shell {
 
 void run_graphical_app(const char* name);
+
+// Windows: apps stay open when minimised and show on the bottom bar.
+// app_window_exists(): is an app already open (shown or minimised)?
+// open_app_window(): makes room for the app's window and returns its canonical
+// name, or nullptr if it is not an app or the bottom bar is full.
+// set_desktop_painter(): how to repaint the desktop (and flip it to the display
+// only if `present`) when windows move, change size or are switched.
+bool app_window_exists(const char* name);
+const char* open_app_window(const char* name);
+void set_desktop_painter(void (*paint)(bool present));
 void wifi_startup();
 
 // Desktop icons and right-click menu (see apps_gui.cpp).
