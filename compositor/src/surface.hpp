@@ -55,6 +55,12 @@ std::size_t pixel_height();
 void draw_pixel(std::size_t x, std::size_t y, Color color);
 std::uint32_t read_pixel_raw(std::size_t x, std::size_t y);
 void draw_pixel_raw(std::size_t x, std::size_t y, std::uint32_t pixel);
+// Whole blocks of raw pixels (stride = pixels per row of `pixels`), one row at a
+// time; x and y must be on the screen, the right and bottom are clipped.
+void write_pixels(std::size_t x, std::size_t y, std::size_t width, std::size_t height,
+                  const std::uint32_t* pixels, std::size_t stride);
+void read_pixels(std::size_t x, std::size_t y, std::size_t width, std::size_t height,
+                 std::uint32_t* pixels, std::size_t stride);
 void fill_pixel_rect(std::size_t x, std::size_t y, std::size_t width,
 					 std::size_t height, Color color);
 void draw_rgb_bitmap(std::size_t x, std::size_t y, std::size_t width,

@@ -62,12 +62,21 @@ void set_mouse_sink(MouseSink sink) { mouse_sink = sink; }
 int last_click_x() { return click_x; }
 int last_click_y() { return click_y; }
 
+static bool redraw_requested = false;
+void request_redraw() { redraw_requested = true; }
+static std::uint8_t take_redraw() {
+    if (!redraw_requested) return 0;
+    redraw_requested = false;
+    return SC_REDRAW;
+}
+
 std::uint8_t read_scancode() {
     while (true) {
         if (auto code = keyboard_event()) return *code;
         if (poll_mouse()) return SC_MOUSE_CLICK;
         if (auto right = take_right()) return right;
         if (auto wheel = take_wheel()) return wheel;
+        if (auto redraw = take_redraw()) return redraw;
         __asm__ volatile("hlt"); // any interrupt (keyboard, mouse, timer) wakes us
     }
 }
@@ -77,6 +86,7 @@ std::optional<std::uint8_t> try_read_scancode() {
     if (poll_mouse()) return SC_MOUSE_CLICK;
     if (auto right = take_right()) return right;
     if (auto wheel = take_wheel()) return wheel;
+    if (auto redraw = take_redraw()) return redraw;
     return std::nullopt;
 }
 

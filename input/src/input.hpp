@@ -29,6 +29,13 @@ constexpr std::uint8_t SC_WHEEL_DOWN = 0xFC;
 // the right button ignore it.
 constexpr std::uint8_t SC_MOUSE_RIGHT = 0xFB;
 
+// Pseudo-scancode asking the running app to redraw: its window moved or changed
+// size, so it must draw it again and work out where its buttons now are. It is
+// delivered once per request_redraw(). Apps that do not know it ignore it like
+// any unused key, which makes most of them redraw anyway.
+constexpr std::uint8_t SC_REDRAW = 0xFA;
+void request_redraw();
+
 // The mouse sink is called whenever a screen waits for or polls the keyboard;
 // it moves the pointer and returns true (with the click position) on a click.
 using MouseSink = bool (*)(int& click_x, int& click_y);

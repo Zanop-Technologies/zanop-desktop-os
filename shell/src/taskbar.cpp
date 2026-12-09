@@ -6,6 +6,7 @@
 #include "desktop.hpp"
 #include "fx.hpp"
 #include "menubar.hpp"
+#include "windows.hpp"
 
 // NOTE: no live clock here yet -- the kernel's RTC driver's real
 // current namespace hasn't been confirmed this session (same risk
@@ -95,24 +96,28 @@ void draw_bottom_bar() {
         surface::draw_text(38, bar_y + 22, "START", {12, 24, 36}, 1);
         surface::fill_pixel_rect(150, bar_y + 10, 2, 36, {62, 83, 94});
         surface::draw_text(172, bar_y + 22, "DESKTOP", {238, 245, 248}, 1);
-        if (g_open_app) {
-            // Button for the open app: its icon and name, highlighted, with a
-            // cyan underline. It sits clear of DESKTOP (x 156-240) and of the
-            // "N APPS" area at the right edge.
-            const char* name = app_name(g_open_app);
-            std::size_t len = 0;
-            while (name[len]) ++len;
-            const std::size_t button_x = 256;
-            const std::size_t button_w = ICON_SIZE + 24 + len * 6;
-            const std::size_t grown_w = button_w * static_cast<std::size_t>(g_open_progress) / 100;
-            surface::fill_pixel_rect(button_x, bar_y + 4, grown_w, 48, {30, 52, 66});
-            surface::fill_pixel_rect(button_x, bar_y + 49, grown_w, 3, {83, 220, 206});
-            if (g_open_progress >= 100) {          // contents appear once it has grown
-                surface::draw_rgb_bitmap(button_x + 8, bar_y + 8, ICON_SIZE, ICON_SIZE,
-                                         app_icon(g_open_app));
-                surface::draw_text(button_x + ICON_SIZE + 16, bar_y + 22, name,
-                                   {238, 245, 248}, 1);
+        // One button per open window, in the order they were opened. The one
+        // showing is bright with a cyan underline; a minimised one is dim, and
+        // clicking it brings it back. (windows.hpp lays the buttons out and
+        // handles the clicks.)
+        wm::set_screen(static_cast<int>(width), static_cast<int>(height));
+        for (int k = 0; k < wm::open_count(); ++k) {
+            const int slot = wm::dock[k];
+            const wm::Frame b = wm::dock_button(k);
+            const bool showing = wm::state_of(slot) == wm::State::Active;
+            const bool growing = g_open_app != nullptr && wm::app_of(slot) == g_open_app;
+            const std::size_t grown_w = growing
+                ? static_cast<std::size_t>(b.w) * static_cast<std::size_t>(g_open_progress) / 100
+                : static_cast<std::size_t>(b.w);
+            surface::fill_pixel_rect(b.x, b.y, grown_w, b.h,
+                                     showing ? surface::Color{30, 52, 66} : surface::Color{19, 35, 47});
+            surface::fill_pixel_rect(b.x, b.y + b.h - 3, grown_w, 3,
+                                     showing ? surface::Color{83, 220, 206} : surface::Color{62, 83, 94});
+            if (!growing || g_open_progress >= 100) {          // the icon appears once it has grown
+                surface::draw_rgb_bitmap(b.x + (b.w - static_cast<int>(ICON_SIZE)) / 2, b.y + 4,
+                                         ICON_SIZE, ICON_SIZE, app_icon(wm::app_of(slot)));
             }
+            fx::add(b.x, b.y, b.w, b.h);
         }
         std::size_t app_count = 0;
         desktop_apps(app_count);

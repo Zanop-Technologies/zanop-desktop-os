@@ -63,6 +63,7 @@ constexpr unsigned ALL_PINS = (1u << PIN_COUNT) - 1;
 constexpr unsigned SETUP_PIN = 1u << 4;
 unsigned pin_mask = ALL_PINS;
 DesktopTile visible_tiles[PIN_COUNT];
+unsigned tile_marks = 0;     // bit n: the n-th visible tile is selected
 
 unsigned pin_bit(const char* app) {
     if (!app) return 0;
@@ -183,6 +184,15 @@ void draw_graphical_background() {
     std::size_t tile_count = 0;
     const DesktopTile* tiles = desktop_tiles(tile_count);
     for (std::size_t index = 0; index < tile_count; ++index) {
+        if (tile_marks & (1u << index)) {                      // selected: a tinted box with a cyan edge
+            const std::size_t bx = tiles[index].x > 8 ? tiles[index].x - 8 : 0;
+            const std::size_t by = tiles[index].y > 4 ? tiles[index].y - 4 : 0;
+            surface::fill_pixel_rect(bx, by, 64, 68, {36, 92, 112});
+            surface::fill_pixel_rect(bx, by, 64, 2, CYAN);
+            surface::fill_pixel_rect(bx, by + 66, 64, 2, CYAN);
+            surface::fill_pixel_rect(bx, by, 2, 68, CYAN);
+            surface::fill_pixel_rect(bx + 62, by, 2, 68, CYAN);
+        }
         draw_app_icon(tiles[index].x, tiles[index].y,
                       icon_for_app(tiles[index].app),
                       label_for_app(tiles[index].app));
@@ -242,6 +252,21 @@ PinResult toggle_desktop_pin(const char* app) {
     if (!save_pins(next)) return PinResult::Failed;
     pin_mask = next;
     return PinResult::Saved;
+}
+
+unsigned tile_selection() { return tile_marks; }
+void set_tile_selection(unsigned mask) { tile_marks = mask; }
+
+// The visible tiles the rectangle touches, as a bit mask (same box as the click test).
+unsigned tiles_touching(int lo_x, int lo_y, int hi_x, int hi_y) {
+    std::size_t count = 0;
+    const DesktopTile* tiles = desktop_tiles(count);
+    unsigned mask = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const int left = static_cast<int>(tiles[i].x) - 8, top = static_cast<int>(tiles[i].y) - 4;
+        if (left + 64 > lo_x && left < hi_x && top + 68 > lo_y && top < hi_y) mask |= 1u << i;
+    }
+    return mask;
 }
 
 const DesktopTile* desktop_tiles(std::size_t& count) {

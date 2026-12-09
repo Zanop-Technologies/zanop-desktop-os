@@ -15,10 +15,31 @@ constexpr Size MAX_HOT = 96;
 inline Rect hot[MAX_HOT];
 inline Size hot_count = 0;
 
-inline void clear() { hot_count = 0; }
+// While a window is smaller than its app was laid out for, the part of the app
+// that falls outside the window is cut off (see apps_gui.cpp), so what is
+// clickable is cut off with it: set_clip() makes later regions fit the window.
+inline bool clip_on = false;
+inline Size clip_x = 0, clip_y = 0, clip_w = 0, clip_h = 0;
+inline void set_clip(Size x, Size y, Size w, Size h) { clip_on = true; clip_x = x; clip_y = y; clip_w = w; clip_h = h; }
+inline void clear() { hot_count = 0; clip_on = false; }
 
 inline void add_region(Size x, Size y, Size w, Size h, bool text,
                        bool highlight = false, Shape shape = Shape::automatic) {
+    if (clip_on) {                                  // (signed: windows may hang past the left edge)
+        long long cx0 = static_cast<long long>(x), cy0 = static_cast<long long>(y);
+        long long cx1 = cx0 + static_cast<long long>(w), cy1 = cy0 + static_cast<long long>(h);
+        const long long kx0 = static_cast<long long>(clip_x), ky0 = static_cast<long long>(clip_y);
+        const long long kx1 = kx0 + static_cast<long long>(clip_w), ky1 = ky0 + static_cast<long long>(clip_h);
+        if (cx0 < kx0) cx0 = kx0;
+        if (cy0 < ky0) cy0 = ky0;
+        if (cx1 > kx1) cx1 = kx1;
+        if (cy1 > ky1) cy1 = ky1;
+        if (cx1 <= cx0 || cy1 <= cy0) return;
+        x = static_cast<Size>(cx0);
+        y = static_cast<Size>(cy0);
+        w = static_cast<Size>(cx1 - cx0);
+        h = static_cast<Size>(cy1 - cy0);
+    }
     if (w && h && hot_count < MAX_HOT)
         hot[hot_count++] = {x, y, w, h, text, highlight, shape};
 }
@@ -37,12 +58,12 @@ inline void add_shape(Size x, Size y, Size w, Size h, Shape shape, bool highligh
 
 // Last registered region wins, including non-highlighted text fields.
 inline int region_at(int px, int py) {
-    if (px < 0 || py < 0) return -1;
-    const auto x = static_cast<Size>(px);
-    const auto y = static_cast<Size>(py);
+    // A region of a window that hangs past the left edge starts "before" 0: its x
+    // is stored wrapped around, and read back here as a negative number.
     for (Size i = hot_count; i-- > 0;) {
         const Rect& r = hot[i];
-        if (x >= r.x && x - r.x < r.w && y >= r.y && y - r.y < r.h)
+        const long long rx = static_cast<long long>(r.x), ry = static_cast<long long>(r.y);
+        if (px >= rx && px - rx < static_cast<long long>(r.w) && py >= ry && py - ry < static_cast<long long>(r.h))
             return static_cast<int>(i);
     }
     return -1;
