@@ -43,6 +43,7 @@ std::size_t boot_payload_size = 0;
 char account_fields[3][ACCOUNT_FIELD_CAPACITY] = {};
 std::size_t account_field_lengths[3] = {};
 int account_active_field = 0;
+bool account_no_password = false;   // F2 or a click toggles: create the account without a password
 const char* account_error = nullptr;
 
 bool memory_sufficient() {
@@ -74,6 +75,7 @@ void clear_account_form() {
         }
     }
     account_active_field = 0;
+    account_no_password = false;
     account_error = nullptr;
 }
 
@@ -94,6 +96,14 @@ void draw_account_field(std::size_t width, int y, int field,
     surface::fill_pixel_rect(235, y + 17, width - 278, 28, WHITE);
 
     char shown[49];
+    if (field > 0 && account_no_password) {
+        const char* none = "(NO PASSWORD)";
+        std::size_t n = 0;
+        while (none[n] != '\0') { shown[n] = none[n]; ++n; }
+        shown[n] = '\0';
+        surface::draw_text(246, y + 25, shown, MUTED, 1);
+        return;
+    }
     std::size_t length = account_field_lengths[field];
     if (length >= sizeof(shown)) length = sizeof(shown) - 1;
     for (std::size_t index = 0; index < length; ++index) {
@@ -115,6 +125,17 @@ bool submit_account_form() {
         account_error = "ENTER A USERNAME";
         account_active_field = 0;
         return false;
+    }
+    if (account_no_password) {
+        const auth::Status none_status = auth::bootstrap_without_password(account_fields[0]);
+        if (none_status != auth::Status::Ok) {
+            account_error = auth::status_text(none_status);
+            account_active_field = 0;
+            return false;
+        }
+        clear_account_form();
+        page = Page::Edition;
+        return true;
     }
     if (account_field_lengths[1] < 8) {
         account_error = "PASSWORD MUST BE AT LEAST 8 CHARACTERS";
@@ -160,14 +181,26 @@ bool handle_account_key(std::uint8_t scancode) {
         return scancode == 0x1C;
     }
 
+    if (scancode == 0x3C) {                       // F2: no password
+        account_no_password = !account_no_password;
+        if (account_no_password) {
+            for (std::size_t f = 1; f < 3; ++f) {
+                account_field_lengths[f] = 0;
+                account_fields[f][0] = '\0';
+            }
+            account_active_field = 0;
+        }
+        account_error = nullptr;
+        return true;
+    }
     if (scancode == 0x0F) {
-        account_active_field = (account_active_field + 1) % 3;
+        account_active_field = account_no_password ? 0 : (account_active_field + 1) % 3;
         account_error = nullptr;
         return true;
     }
     if (scancode == 0x1C) {
         account_error = nullptr;
-        if (account_active_field < 2) {
+        if (account_active_field < 2 && !account_no_password) {
             ++account_active_field;
         } else {
             submit_account_form();
@@ -187,6 +220,7 @@ bool handle_account_key(std::uint8_t scancode) {
     if (*character < 32 || *character > 126) return false;
 
     const std::size_t field = static_cast<std::size_t>(account_active_field);
+    if (field > 0 && account_no_password) return false;
     const std::size_t max_length = field == 0
         ? ACCOUNT_USERNAME_MAX : ACCOUNT_FIELD_CAPACITY - 1;
     if (account_field_lengths[field] >= max_length) return false;
@@ -296,8 +330,11 @@ void draw_account(std::size_t width, std::size_t height) {
         draw_account_field(width, 154, 0, "USERNAME", false);
         draw_account_field(width, 222, 1, "PASSWORD", true);
         draw_account_field(width, 290, 2, "CONFIRM PASSWORD", true);
-        surface::draw_text(232, 360, "CLICK OR TAB TO SELECT A FIELD", MUTED, 1);
-        surface::draw_text(232, 384, "ENTER MOVES FORWARD; CONFIRM CREATES", MUTED, 1);
+        surface::fill_pixel_rect(232, 346, 20, 20, account_no_password ? TEAL : Color{206, 218, 217});
+        surface::fill_pixel_rect(235, 349, 14, 14, account_no_password ? NAVY : WHITE);
+        surface::draw_text(262, 352, "NO PASSWORD   (CLICK OR PRESS F2)", INK, 1);
+        surface::draw_text(232, 380, "CLICK OR TAB TO SELECT A FIELD", MUTED, 1);
+        surface::draw_text(232, 398, "ENTER MOVES FORWARD; CONFIRM CREATES", MUTED, 1);
     }
     if (account_error != nullptr) {
         surface::draw_text(232, 416, account_error, RED, 1);
@@ -575,6 +612,10 @@ bool activate_at_cursor(bool& exit_requested) {
         std::size_t count = 0;
         if (!read_account_count(count)) return true;
         if (count == 0) {
+            if (inside(cursor_x, cursor_y, 232, 342, 420, 28)) {
+                handle_account_key(0x3C);
+                return true;
+            }
             for (int field = 0; field < 3; ++field) {
                 const int field_y = 168 + field * 68;
                 if (inside(cursor_x, cursor_y, 232, field_y,
