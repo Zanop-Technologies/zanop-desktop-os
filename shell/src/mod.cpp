@@ -328,7 +328,10 @@ void run() {
             }
         }
 
-        __asm__ volatile("pause");
+        // Nothing to do until a key or the mouse says so: sleep until the next
+        // interrupt instead of spinning, so an idle desktop does not use a whole
+        // CPU (which a laptop or a virtual machine throttles after a while).
+        __asm__ volatile("hlt");
     }
 }
 

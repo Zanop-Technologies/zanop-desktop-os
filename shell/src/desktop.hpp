@@ -21,6 +21,11 @@ const char* app_name(const char* app);
 
 // Visible pinned tiles, shared by painting and hit detection.
 const DesktopTile* desktop_tiles(std::size_t& count);
+// Selected tiles (a selection rectangle dragged over the desktop): a bit mask by
+// tile position. tiles_touching() says which tiles a rectangle covers.
+unsigned tile_selection();
+void set_tile_selection(unsigned mask);
+unsigned tiles_touching(int lo_x, int lo_y, int hi_x, int hi_y);
 // All available apps, independent of the pinned tiles.
 const char* const* desktop_apps(std::size_t& count);
 

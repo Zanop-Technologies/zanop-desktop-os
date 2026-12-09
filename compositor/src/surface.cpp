@@ -93,6 +93,22 @@ void draw_pixel_raw(std::size_t x, std::size_t y, std::uint32_t pixel) {
                                static_cast<std::uint32_t>(y), pixel);
 }
 
+void write_pixels(std::size_t x, std::size_t y, std::size_t width, std::size_t height,
+                  const std::uint32_t* pixels, std::size_t stride) {
+    if (!graphics_available()) return;
+    Framebuffer::write_pixels(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y),
+                              static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height),
+                              pixels, stride);
+}
+
+void read_pixels(std::size_t x, std::size_t y, std::size_t width, std::size_t height,
+                 std::uint32_t* pixels, std::size_t stride) {
+    if (!graphics_available()) return;
+    Framebuffer::read_pixels(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y),
+                             static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height),
+                             pixels, stride);
+}
+
 void fill_pixel_rect(std::size_t x, std::size_t y, std::size_t width,
                      std::size_t height, Color color) {
     if (!graphics_available() || x >= pixel_width() || y >= pixel_height()) return;

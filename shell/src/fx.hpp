@@ -46,6 +46,10 @@ inline void calibrate() {
     while (!(in8(0x61) & 0x20) && ++guard < 20000000u) {}
     const std::uint64_t spent = rdtsc() - start;
     ticks_per_ms = (guard < 20000000u && spent > 10000) ? spent / 10 : 2000000;
+    // A reading taken while the machine was busy or paused can be wildly off, and
+    // every delay would then last that many times too long: keep it believable
+    // (a counter between 300 MHz and 8 GHz).
+    if (ticks_per_ms < 300000 || ticks_per_ms > 8000000) ticks_per_ms = 2000000;
 }
 
 inline void delay_ms(unsigned ms) {
@@ -59,12 +63,17 @@ inline void delay_ms(unsigned ms) {
 // -- painting ---------------------------------------------------------------
 constexpr std::size_t SAVE_PIXELS = 32768;
 inline std::uint32_t saved[SAVE_PIXELS];
+inline std::uint32_t tinted[SAVE_PIXELS];
 
 inline int cur = -1;            // rectangle currently highlighted
 inline int level = 100;         // 0..100: how far the highlight has faded in
 inline bool busy = false;       // painting; ignore the present hook
 inline int px = 0, py = 0;      // pointer position (set by pointer.hpp)
 inline bool pdown = false;      // left button held
+// Called after on_move() repaints a rectangle on the display: the pointer is
+// drawn straight onto the display too, so repainting under it wipes it out
+// until something draws it again. pointer.hpp sets this to draw it back at once.
+inline void (*after_paint)() = nullptr;
 
 // Mixes every colour byte of `pixel` toward 255 (amount > 0) or toward 0
 // (amount < 0), by |amount|/256. Works for any 8-bit-per-channel layout.
@@ -87,13 +96,14 @@ inline void paint(int index, int amount_level, bool pressed) {
     const Rect r = hot[index];
     if (!r.highlight || r.w == 0 || r.h == 0 || r.w * r.h > SAVE_PIXELS) return;
     if (r.x + r.w > surface::pixel_width() || r.y + r.h > surface::pixel_height()) return;
-    for (std::size_t row = 0; row < r.h; ++row)
-        for (std::size_t col = 0; col < r.w; ++col)
-            saved[row * r.w + col] = surface::read_pixel_raw(r.x + col, r.y + row);
+    if (static_cast<long long>(r.x) < 0 || static_cast<long long>(r.y) < 0) return;   // hangs past the screen edge
+    // Whole rows at a time: one function call per row instead of one per pixel,
+    // which is what made every highlight stall the pointer on a slow machine.
+    surface::read_pixels(r.x, r.y, r.w, r.h, saved, r.w);
     const int amount = (pressed ? -90 : 56) * amount_level / 100;
-    for (std::size_t row = 0; row < r.h; ++row)
-        for (std::size_t col = 0; col < r.w; ++col)
-            surface::draw_pixel_raw(r.x + col, r.y + row, mix(saved[row * r.w + col], amount));
+    const std::size_t count = r.w * r.h;
+    for (std::size_t i = 0; i < count; ++i) tinted[i] = mix(saved[i], amount);
+    surface::write_pixels(r.x, r.y, r.w, r.h, tinted, r.w);
     if (amount_level >= 60) {
         const surface::Color edge{83, 220, 206};
         surface::fill_pixel_rect(r.x, r.y, r.w, 2, edge);
@@ -104,9 +114,7 @@ inline void paint(int index, int amount_level, bool pressed) {
     busy = true;
     surface::present_rect(r.x, r.y, r.w, r.h);
     busy = false;
-    for (std::size_t row = 0; row < r.h; ++row)
-        for (std::size_t col = 0; col < r.w; ++col)
-            surface::draw_pixel_raw(r.x + col, r.y + row, saved[row * r.w + col]);
+    surface::write_pixels(r.x, r.y, r.w, r.h, saved, r.w);
 }
 
 // Runs after every flip (from the present hook): re-applies the highlight,
@@ -128,14 +136,15 @@ inline void on_move() {
         busy = true;
         surface::present_rect(hot[old].x, hot[old].y, hot[old].w, hot[old].h);
         busy = false;
+        if (after_paint) after_paint();
     }
     if (cur < 0) return;
-    for (int step = 1; step <= 3; ++step) {            // ~24 ms fade-in
-        level = step * 34 > 100 ? 100 : step * 34;
-        paint(cur, level, pdown);
-        delay_ms(8);
-    }
+    // The highlight appears at once. It used to fade in over three steps with a
+    // wait after each, but nothing reads the mouse during a wait, so the pointer
+    // stalled for ~25 ms every time it crossed from one button to the next.
     level = 100;
+    paint(cur, level, pdown);
+    if (after_paint) after_paint();
 }
 
 // A press on a highlighted rectangle: show it pushed in for a moment so the

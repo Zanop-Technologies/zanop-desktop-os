@@ -105,6 +105,20 @@ inline void overlay() {
     shown_y = cursor_y;
 }
 
+// Puts the pointer back on the display at its current position after a highlight
+// was repainted underneath it (see fx::on_move): without this it vanished for
+// the length of the fade every time it crossed from one button to the next.
+inline void restore_after_paint() {
+    if (!enabled || !surface::graphics_available()) return;
+    if (shown_x != cursor_x || shown_y != cursor_y) {
+        compositing = true;                       // flip the old spot back, pointer-free
+        surface::present_rect(static_cast<std::size_t>(shown_x), static_cast<std::size_t>(shown_y),
+                              WIDTH, HEIGHT);
+        compositing = false;
+    }
+    overlay();
+}
+
 // Registered with surface::set_present_hook().
 inline void on_present() {
     if (compositing || fx::busy) return;
@@ -202,6 +216,7 @@ inline bool service(int& click_x, int& click_y) {
 
 inline void install() {
     surface::set_present_hook(on_present);
+    fx::after_paint = restore_after_paint;
     input::set_mouse_sink(service);
 }
 

@@ -3625,6 +3625,7 @@ bool desktop_press(int px, int py, void (*redraw)(void*), void* context) {
         return false;
     }
     const selection::Marks before = g_desktop_marks;        // kept when Ctrl is held
+    const unsigned tiles_before = tile_selection();
     const bool keep = input::ctrl_held();
     bool moved = false;
     int drawn_x = px, drawn_y = py;
@@ -3648,6 +3649,8 @@ bool desktop_press(int px, int py, void (*redraw)(void*), void* context) {
             desktop_slot(i, x, y);
             if (x + 76 > lo_x && x - 8 < hi_x && y + 68 > lo_y && y - 4 < hi_y) g_desktop_marks.set(i, true);
         }
+        const unsigned touched = tiles_touching(lo_x, lo_y, hi_x, hi_y);   // app icons too
+        set_tile_selection(keep ? (tiles_before | touched) : touched);
         redraw(context);
     }
     if (moved) {
@@ -3659,8 +3662,9 @@ bool desktop_press(int px, int py, void (*redraw)(void*), void* context) {
         g_desktop_marks.set_range(static_cast<std::size_t>(hit), static_cast<std::size_t>(hit));
         return desktop_open_at(px, py);
     }
-    if (g_desktop_marks.total(desktop_count()) > 0) {
+    if (g_desktop_marks.total(desktop_count()) > 0 || tile_selection() != 0) {
         g_desktop_marks.clear();
+        set_tile_selection(0);
         redraw(context);
     }
     return false;
