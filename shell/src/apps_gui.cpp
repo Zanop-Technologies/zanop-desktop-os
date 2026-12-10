@@ -336,6 +336,7 @@ void draw_button(std::size_t x, std::size_t y, std::size_t w, const char* label)
 // greyed out (without the '~'): it cannot be chosen, and the pointer shows the
 // not-allowed cursor over it; clicking it leaves the menu open.
 int context_menu(int at_x, int at_y, const char* const* labels, std::size_t count) {
+    struct PopupScope { PopupScope() { wm::popup_open = true; } ~PopupScope() { wm::popup_open = false; } } popup_scope;
     constexpr std::size_t ITEM_H = 26;
     constexpr std::size_t WIDTH = 120;
     const std::size_t height = count * ITEM_H;
@@ -3749,6 +3750,7 @@ struct SavedWindow {
 std::uint32_t g_snapshot[wm::MAX_WINDOWS][SNAP_PIXELS];
 SavedWindow g_saved[wm::MAX_WINDOWS];
 void (*g_paint_desktop)(bool present) = nullptr;
+const char* g_launch_after_minimise = nullptr;   // app to start once the window is out of the way
 
 void save_window(int slot) {
     SavedWindow& saved = g_saved[slot];
@@ -4001,6 +4003,27 @@ void window_action(int action) {
         input::request_redraw();
     } else if (action == wm::DRAG) {
         drag_current();
+    } else if (action == wm::DESKTOP_CLICK) {
+        // The desktop was clicked: switch to it. A click on an app icon opens
+        // that app (or brings its window back); anything else shows the bare desktop.
+        const char* clicked = nullptr;
+        std::size_t count = 0;
+        const DesktopTile* tiles = desktop_tiles(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            const int left = static_cast<int>(tiles[i].x), top = static_cast<int>(tiles[i].y);
+            if (wm::click_px >= left - 8 && wm::click_px < left + 56 &&
+                wm::click_py >= top - 4 && wm::click_py < top + 64) clicked = tiles[i].app;
+        }
+        const bool is_setup = clicked && clicked[0] == 's' && clicked[1] == 'e' && clicked[2] == 't' &&
+                              clicked[3] == 'u';        // the installer is not a window: just show the desktop
+        const char* app = clicked && !is_setup ? canonical_app(clicked) : nullptr;
+        const int target = app ? wm::find(app) : -1;
+        if (app && target != wm::cur) {
+            if (target < 0) g_launch_after_minimise = app;
+            minimise_current(target);
+        } else {
+            minimise_current(-1);
+        }
     } else if (action == wm::SWALLOW) {
         // a click on content that a small window cuts off: nothing to do
     } else if (action <= wm::RESIZE - 1) {
@@ -4061,6 +4084,11 @@ void run_graphical_app(const char* name) {
             slot = -1;
         } else {
             slot = wm::take_request();
+            if (slot < 0 && g_launch_after_minimise) {          // an icon was clicked on the desktop
+                const char* next = open_app_window(g_launch_after_minimise);
+                g_launch_after_minimise = nullptr;
+                if (next) slot = wm::find(next);
+            }
         }
     }
 }
