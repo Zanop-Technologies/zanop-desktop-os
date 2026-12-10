@@ -99,25 +99,27 @@ Use a disposable virtual disk for testing.
 ## System Folder
 
 ```text
-/
-├── system/
-│   ├── bin        commands
-│   ├── apps       programs
-│   ├── icons
-│   ├── fonts
-│   └── engine     kernel / core
-├── etc            system settings
-├── var            logs and cache
-├── temp
-├── mnt
-├── external
-└── home/
-    ├── Desktop
-    ├── Documents  (Notes saves here)
-    ├── Downloads
-    ├── Pictures
-    ├── Videos
-    └── Music
+/ # Root folder/
+├── acc # Accounts
+├── boot
+├── binaries 
+├── home/
+│   └── YOUR_USER/
+│       ├── Desktop
+│       ├── Documents
+│       ├── Downloads
+│       ├── Music
+│       ├── Pictures 
+│       └── Videos
+├── mount # Mounted Devices
+├── misc # Misceallanuos Files
+├── temp 
+└── system/
+    ├── bin   Commands
+    ├── apps
+    ├── icons
+    ├── fonts
+    └── engine
 ```
 
 The System folder is protected from deletion.
