@@ -22,6 +22,10 @@ bool desktop_press(int x, int y, void (*redraw)(void*), void* context);
 void desktop_copy_selected();
 void desktop_select_all();
 bool desktop_right_click(int x, int y);
+// Right click on a desktop app icon: offers "UNPIN FROM DESKTOP". True if chosen.
+bool desktop_icon_menu(int x, int y);
+// Message for desktop_show_notice(); a leading "!" marks an error.
+void desktop_notice(const char* message);
 void desktop_run_pending();
 void desktop_paste();
 void desktop_show_notice();

@@ -4269,6 +4269,13 @@ bool desktop_right_click(int px, int py) {
     return false;
 }
 
+bool desktop_icon_menu(int px, int py) {
+    const char* labels[1] = {"UNPIN FROM DESKTOP"};
+    return context_menu(px, py, labels, 1) == 0;
+}
+
+void desktop_notice(const char* message) { g_desktop_notice = message; }
+
 // Runs the action chosen in the desktop menu (after the desktop was repainted).
 void desktop_run_pending() {
     if (g_pending < 0) return;
