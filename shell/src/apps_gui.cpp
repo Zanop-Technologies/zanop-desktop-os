@@ -4253,7 +4253,7 @@ bool desktop_press(int px, int py, void (*redraw)(void*), void* context) {
 void desktop_copy_selected() {
     g_menu_limited = false;
     g_desktop_notice = g_desktop_marks.total(desktop_count()) > 0
-        ? copy_marked(DESKTOP_DIR, g_desktop_marks, desktop_count()) : "!SELECT SOMETHING ON THE DESKTOP FIRST";
+        ? copy_marked(DESKTOP_DIR, g_desktop_marks, desktop_count()) : "!SELECT FIRST: CTRL+CLICK OR RIGHT-CLICK AN ITEM";
 }
 void desktop_select_all() { g_desktop_marks.select_all(desktop_count()); }
 
