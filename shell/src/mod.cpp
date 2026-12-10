@@ -281,7 +281,20 @@ void run() {
                 const std::size_t sh = surface::pixel_height();
                 const bool on_bars = ry < static_cast<int>(menubar::BAR_HEIGHT) ||
                                      ry >= static_cast<int>(sh > 56 ? sh - 56 : 0);
-                if (surface::graphics_available() && !on_bars && !menu_open &&
+                const char* icon_app = (!on_bars && !menu_open && g_dropdown == menubar::NONE)
+                    ? app_at(rx, ry) : nullptr;
+                if (surface::graphics_available() && icon_app) {
+                    if (desktop_icon_menu(rx, ry)) {
+                        const PinResult result = toggle_desktop_pin(icon_app);
+                        set_tile_selection(0);
+                        redraw(menu_open, &menu);
+                        desktop_notice(result == PinResult::Failed ? "!COULD NOT UNPIN (SAVE FAILED)"
+                            : result == PinResult::SessionOnly ? "UNPINNED (THIS SESSION ONLY)"
+                            : "UNPINNED - USE THE APPS MENU TO OPEN IT");
+                        desktop_show_notice();
+                        redraw(menu_open, &menu);
+                    } else redraw(menu_open, &menu);
+                } else if (surface::graphics_available() && !on_bars && !menu_open &&
                     g_dropdown == menubar::NONE && !app_at(rx, ry)) {
                     const bool open_files = desktop_right_click(rx, ry);
                     if (open_files) launch_app("files", menu_open, menu);

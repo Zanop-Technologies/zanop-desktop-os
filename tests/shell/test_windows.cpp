@@ -102,7 +102,8 @@ int main() {
     CHECK(click_action(80 + 640 - 2, 80 + 10) == RESIZE - (EDGE_RIGHT | EDGE_TOP));   // near a corner on the side
     CHECK(click_action(80 + 10, 80 + 440 - 2) == RESIZE - (EDGE_LEFT | EDGE_BOTTOM)); // near a corner on the bottom
     CHECK(click_action(80 - 3, 300) == RESIZE - EDGE_LEFT);                           // a little outside counts
-    CHECK(click_action(80 - 8, 300) == NO_ACTION);
+    CHECK(click_action(80 - 8, 300) == NO_ACTION);                                    // shadow / grip band
+    CHECK(click_action(80 - 12, 300) == DESKTOP_CLICK);                               // well outside: the desktop
     {   // a window that hangs over the bottom bar does not take clicks meant for it
         const Frame keep = slots[cur].frame;
         set_frame({100, 500, 400, 300});
@@ -114,7 +115,7 @@ int main() {
         cur = a; set_frame({100, 100, 500, 350});
         CHECK(click_action(300, 100 + 400) == SWALLOW);          // below the window, inside the 640x440 area
         CHECK(click_action(100 + 560, 300) == SWALLOW);          // right of it
-        CHECK(click_action(100 + 700, 300) == NO_ACTION);        // beyond the app's area
+        CHECK(click_action(100 + 700, 300) == DESKTOP_CLICK);     // beyond the app's area: the desktop
         CHECK(click_action(300, 300) == NO_ACTION);              // inside the window
         set_frame({80, 80, 640, 440});
         CHECK(click_action(300, 80 + 445) == NO_ACTION);         // a full-size window cuts nothing off
@@ -207,6 +208,25 @@ int main() {
     int opened = 0;
     for (int i = 0; i < 9; ++i) if (open(names[i]) >= 0) ++opened;
     CHECK(opened == 7);
+
+    // Clicking the desktop while a window shows goes back to the desktop.
+    reset();
+    set_screen(800, 600);
+    const int w = open(NOTES);
+    cur = w;
+    slots[w].frame = {200, 100, 400, 300};
+    CHECK(click_action(50, 200) == DESKTOP_CLICK);               // left of the window
+    CHECK(click_px == 50 && click_py == 200);                    // and where it was
+    CHECK(click_action(150, 500) == DESKTOP_CLICK);              // below it
+    CHECK(click_action(603, 200) != DESKTOP_CLICK);                 // its shadow is still the window
+    CHECK(click_action(300, 200) == NO_ACTION);                  // inside the window: the app's
+    CHECK(click_action(50, 10) == NO_ACTION);                    // the top bar keeps its menus
+    CHECK(click_action(50, 580) != DESKTOP_CLICK);               // the bottom bar is its own thing
+    popup_open = true;
+    CHECK(click_action(50, 200) == NO_ACTION);                   // a pop-up menu gets the click
+    popup_open = false;
+    cur = -1;
+    CHECK(click_action(50, 200) == NO_ACTION);                   // on the desktop itself: nothing to do
 
     std::printf("%d checks, 0 failures\n", checks);
     return 0;

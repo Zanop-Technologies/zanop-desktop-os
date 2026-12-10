@@ -323,9 +323,14 @@ constexpr int MINIMISE = -1;
 constexpr int NO_ACTION = -2;
 constexpr int MAXIMISE = -3;
 constexpr int DRAG = -4;
+constexpr int DESKTOP_CLICK = -6;       // a click on the desktop outside the window: go back to the desktop
 constexpr int SWALLOW = -5;             // a click on content cut off by a small window: ignored
 constexpr int RESIZE = -100;            // RESIZE - edges: a grab of the window's edge or corner
+inline bool popup_open = false;          // a pop-up menu is open: clicks belong to it
+inline int click_px = 0, click_py = 0;   // where the last click handled below happened
 inline int click_action(int px, int py) {
+    click_px = px;
+    click_py = py;
     if (cur < 0) return NO_ACTION;
     const Frame& f = slots[cur].frame;
     if (py >= screen_h - BOTTOM_BAR_H) {          // the bottom bar is always on top of a window
@@ -347,6 +352,14 @@ inline int click_action(int px, int py) {
     if (!inside(px, py, f.x, f.y, f.w, f.h) && inside(px, py, f.x, f.y, 640, 440) &&
         py >= TOP_BAR_H && py < screen_h - BOTTOM_BAR_H)
         return SWALLOW;
+    // A click on the desktop itself (outside the window, between the two bars)
+    // leaves the window and shows the desktop; apps_gui.cpp then opens the icon
+    // that was clicked, if there is one.
+    // (The window's shadow and resize grip, SHADOW pixels around it, still count as the window.)
+    constexpr int SHADOW = 10;
+    if (!popup_open && !inside(px, py, f.x - SHADOW, f.y - SHADOW, f.w + 2 * SHADOW, f.h + 2 * SHADOW) &&
+        py >= TOP_BAR_H && py < screen_h - BOTTOM_BAR_H)
+        return DESKTOP_CLICK;
     return NO_ACTION;
 }
 

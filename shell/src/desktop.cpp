@@ -1,4 +1,5 @@
 #include "desktop.hpp"
+#include "pin_layout.hpp"
 #include "../../compositor/src/surface.hpp"
 #include "embedded_icons.hpp"
 #include "fx.hpp"
@@ -83,21 +84,18 @@ unsigned available_pins() {
 void load_pins() {
     pin_mask = available_pins();
     if (!FS::is_mounted()) return;
-    std::uint8_t data[6];
+    std::uint8_t data[pin_layout::FILE_SIZE];
     std::size_t size = 0;
+    unsigned saved = 0;
     if (!FS::read_file(PINS_PATH, data, sizeof(data), size) ||
-        size != sizeof(data) || data[0] != 'P' || data[1] != 'I' ||
-        data[2] != 'N' || data[3] != '1' ||
-        (static_cast<unsigned>(data[4]) ^ data[5]) != ALL_PINS) return;
-    pin_mask = data[4] & available_pins();
+        !pin_layout::decode(data, size, ALL_PINS, saved)) return;
+    pin_mask = saved & available_pins();
 }
 
 bool save_pins(unsigned mask) {
     const pointer::Busy busy;
-    const std::uint8_t data[] = {
-        'P', 'I', 'N', '1', static_cast<std::uint8_t>(mask),
-        static_cast<std::uint8_t>(mask ^ ALL_PINS)
-    };
+    std::uint8_t data[pin_layout::FILE_SIZE];
+    pin_layout::encode(mask, ALL_PINS, data);
     return FS::write_file(PINS_PATH, data, sizeof(data));
 }
 
@@ -275,7 +273,11 @@ const DesktopTile* desktop_tiles(std::size_t& count) {
         ? sizeof(TILES_INSTALLED) / sizeof(TILES_INSTALLED[0]) : PIN_COUNT;
     count = 0;
     for (std::size_t i = 0; i < total; ++i)
-        if (app_pinned(layout[i].app)) visible_tiles[count++] = layout[i];
+        if (app_pinned(layout[i].app)) {
+            // Pack the visible icons into consecutive slots: no gap is left.
+            visible_tiles[count] = {layout[i].app, pin_layout::slot_x(count), pin_layout::slot_y(count)};
+            ++count;
+        }
     return visible_tiles;
 }
 
