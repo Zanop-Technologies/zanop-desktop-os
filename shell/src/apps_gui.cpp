@@ -13,6 +13,7 @@
 #include "wifi.hpp"
 #include "notes_files.hpp"
 #include "clipboard.hpp"
+#include "terminal_font.hpp"
 #include "../../compositor/src/surface.hpp"
 #include "../../input/src/input.hpp"
 #include "../../login/src/login_screen.hpp"
@@ -3344,14 +3345,55 @@ void term_paste_into(char* input_text, std::size_t& input_len, std::size_t capac
     input_text[input_len] = '\0';
 }
 
+// Terminal text: 8x16 glyphs, so every character is TERM_ADV pixels wide.
+constexpr std::size_t TERM_ADV = terminal_font::WIDTH;
+
+void term_text(std::size_t x, std::size_t y, const char* text, Color color) {
+    for (std::size_t i = 0; text[i] != '\0'; ++i) {
+        const std::uint8_t* glyph = terminal_font::glyph(text[i]);
+        for (std::size_t row = 0; row < terminal_font::HEIGHT; ++row) {
+            const std::uint8_t bits = glyph[row];
+            std::size_t col = 0;
+            while (col < terminal_font::WIDTH) {          // one rectangle per run of lit pixels
+                if (!(bits & (0x80u >> col))) { ++col; continue; }
+                std::size_t run = 1;
+                while (col + run < terminal_font::WIDTH && (bits & (0x80u >> (col + run)))) ++run;
+                surface::fill_pixel_rect(x + i * TERM_ADV + col, y + row, run, 1, color);
+                col += run;
+            }
+        }
+    }
+}
+
+// The prompt in GNOME Terminal colours: user@host green, :path blue, $ plain.
+void term_prompt_text(std::size_t x, std::size_t y, const char* prompt,
+                      Color user_color, Color path_color, Color plain) {
+    char part[TERM_COLS + 2];
+    std::size_t start = 0, colon = 0, n = text_length(prompt);
+    while (colon < n && prompt[colon] != ':') ++colon;
+    auto piece = [&](std::size_t from, std::size_t to, Color color) {
+        std::size_t k = 0;
+        for (std::size_t i = from; i < to && k < sizeof(part) - 1; ++i) part[k++] = prompt[i];
+        part[k] = '\0';
+        term_text(x + from * TERM_ADV, y, part, color);
+    };
+    if (colon == n) { piece(0, n, user_color); return; }
+    piece(start, colon, user_color);
+    std::size_t dollar = colon;
+    while (dollar < n && prompt[dollar] != '$') ++dollar;
+    piece(colon, colon + 1, plain);
+    piece(colon + 1, dollar, path_color);
+    piece(dollar, n, plain);
+}
+
 void term_draw(const AppFrame& frame, const char* input_text,
                const char* prompt) {
     if (frame.width <= 48 || frame.height <= 100) return;
-    const Color background{0, 0, 0};
-    const Color foreground{245, 245, 245};
-    const Color green{125, 210, 0};
-    const auto font = surface::Font::Terminal;
-    const std::size_t columns = (frame.width - 48) / surface::text_advance(1);
+    const Color background{30, 30, 30};
+    const Color foreground{238, 238, 236};
+    const Color green{138, 226, 52};
+    const Color blue{114, 159, 207};
+    const std::size_t columns = (frame.width - 48) / TERM_ADV;
     const std::size_t rows = (frame.height - 100) / 16;
     if (!rows || !columns) return;
     surface::fill_pixel_rect(frame.x + 8, frame.y + 60,
@@ -3390,11 +3432,11 @@ void term_draw(const AppFrame& frame, const char* input_text,
                     std::size_t to = vr == r1 ? c1 : seg;
                     if (to > seg) to = seg;
                     if (from < to)
-                        surface::fill_pixel_rect(frame.x + 24 + from * surface::text_advance(1), y,
-                                                 (to - from) * surface::text_advance(1), 16, {52, 84, 132});
+                        surface::fill_pixel_rect(frame.x + 24 + from * TERM_ADV, y,
+                                                 (to - from) * TERM_ADV, 16, {52, 84, 132});
                 }
             }
-            surface::draw_text(frame.x + 24, y, line, foreground, 1, font);
+            term_text(frame.x + 24, y, line, foreground);
             y += 16;
         }
     }
@@ -3424,16 +3466,16 @@ void term_draw(const AppFrame& frame, const char* input_text,
     const auto prompt_len = text_length(prompt);
     const auto input_len = text_length(input_text);
     if (prompt_len < columns) {
-        surface::draw_text(frame.x + 24, y, prompt, green, 1, font);
+        term_prompt_text(frame.x + 24, y, prompt, green, blue, foreground);
         const auto room = columns - prompt_len;
         const auto offset = input_len >= room ? input_len - room + 1 : 0;
-        const auto x = frame.x + 24 + prompt_len * surface::text_advance(1);
-        fx::add_text(x, y, room * surface::text_advance(1), 16);
-        surface::draw_text(x, y, input_text + offset, foreground, 1, font);
-        surface::draw_text(x + (input_len - offset) * surface::text_advance(1),
-                           y, "_", foreground, 1, font);
+        const auto x = frame.x + 24 + prompt_len * TERM_ADV;
+        fx::add_text(x, y, room * TERM_ADV, 16);
+        term_text(x, y, input_text + offset, foreground);
+        surface::fill_pixel_rect(x + (input_len - offset) * TERM_ADV, y, TERM_ADV, 16,
+                                 {238, 238, 236});                   // block cursor
     } else {
-        surface::draw_text(frame.x + 24, y, prompt + prompt_len - columns, green, 1, font);
+        term_text(frame.x + 24, y, prompt + prompt_len - columns, green);
     }
     present_frame(frame);
 }
@@ -3457,7 +3499,7 @@ void draw_terminal() {
         std::size_t p = 0;
         const char* name = legacy_shell::computer_name();
         while (*name && p < sizeof(prompt) - 1) prompt[p++] = *name++;
-        const char* mid = "@zanop~$ ";
+        const char* mid = "@zanop:~$ ";
         for (std::size_t i = 0; mid[i] && p < sizeof(prompt) - 1; ++i) prompt[p++] = mid[i];
         prompt[p] = '\0';
     };
@@ -3504,7 +3546,7 @@ void draw_terminal() {
                        cy >= static_cast<int>(frame.y + 76) &&
                        cy < static_cast<int>(frame.y + 76 + term_rows_shown * 16)) {
                 // Press in the output: dragging selects text.
-                const std::size_t adv = surface::text_advance(1);
+                const std::size_t adv = TERM_ADV;
                 auto pointer_row = [&]() {
                     const int rel = pointer::cursor_y - static_cast<int>(frame.y + 76);
                     std::size_t r = rel <= 0 ? 0 : static_cast<std::size_t>(rel) / 16;
