@@ -1556,6 +1556,48 @@ const char* copy_notes(const NoteList& list, const selection::Marks& marks, std:
                        : count_message(copied, " NOTES COPIED - CTRL+V TO PASTE");
 }
 
+// -- search in a list -----------------------------------------------------------
+// Case-insensitive "does `name` contain `query`" (an empty query matches nothing).
+bool name_matches(const char* name, const char* query) {
+    if (query[0] == '\0') return false;
+    auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+    for (std::size_t start = 0; name[start] != '\0'; ++start) {
+        std::size_t k = 0;
+        while (query[k] != '\0' && name[start + k] != '\0' && lower(name[start + k]) == lower(query[k])) ++k;
+        if (query[k] == '\0') return true;
+        if (name[start + k] == '\0') return false;
+    }
+    return false;
+}
+
+// Where the search box goes: right of the window's subtitle (a path, or "PICK A NOTE"),
+// ending before the toolbar buttons that start at `buttons_x`.
+void search_box_rect(std::size_t frame_x, std::size_t buttons_x, std::size_t subtitle_length,
+                     std::size_t& box_x, std::size_t& box_w) {
+    box_x = frame_x + 48 + subtitle_length * 6 + 14;
+    box_w = buttons_x > box_x + 12 ? buttons_x - 12 - box_x : 0;
+    if (box_w > 280) box_w = 280;
+    if (box_w < 110) { box_w = 110; box_x = buttons_x - 12 - box_w; }
+}
+
+// The search box: placeholder or the typed text, a cursor while it has focus,
+// and "n matches" on the right.
+void draw_search_box(std::size_t x, std::size_t y, std::size_t w, const char* query,
+                     bool active, const char* hint, const char* result, bool result_ok) {
+    surface::fill_pixel_rect(x, y, w, 26, active ? Color{250, 252, 252} : Color{228, 238, 240});
+    surface::fill_pixel_rect(x, y + 24, w, 2, active ? TEAL : Color{170, 190, 196});
+    if (query[0] == '\0' && !active) {
+        surface::draw_text(x + 10, y + 9, hint, MUTED, 1);
+    } else {
+        surface::draw_text(x + 10, y + 9, query, INK, 1);
+        if (active) surface::fill_pixel_rect(x + 10 + text_length(query) * 6, y + 6, 2, 14, TEAL);
+    }
+    if (result[0] != '\0') {
+        surface::draw_text(x + w - 10 - text_length(result) * 6, y + 9, result,
+                           result_ok ? TEAL : CORAL, 1);
+    }
+}
+
 void draw_notes() {
     notes_migrate_legacy();
     static NoteList list;
@@ -1569,6 +1611,9 @@ void draw_notes() {
     bool pending_open = false;
     std::size_t drag_anchor = 0;
     std::optional<char> drag_character;
+    bool searching = false;            // the search box has the keyboard
+    char query[24] = {};
+    int search_step = 0;               // Up/Down while searching: -1 / +1
     while (true) {
         notes_load_list(list);
         if (list.count == 0) selected = 0;
@@ -1590,6 +1635,19 @@ void draw_notes() {
             draw_button(bar_x + 64, bar_y, 48, "NEW");
             draw_button(bar_x + 120, bar_y, 76, "RENAME");
             draw_button(bar_x + 204, bar_y, 48, "DEL");
+            std::size_t box_x = 0, box_w = 0;
+            search_box_rect(frame.x, bar_x, text_length("PICK A NOTE"), box_x, box_w);
+            char result[20] = {};
+            bool result_ok = true;
+            if (query[0] != '\0') {
+                std::size_t found = 0;
+                for (std::size_t i = 0; i < list.count; ++i) if (name_matches(list.names[i], query)) ++found;
+                result_ok = found > 0;
+                if (found == 0) { const char* none = "NO MATCH"; for (std::size_t i = 0; none[i]; ++i) result[i] = none[i]; }
+                else count_message(found, found == 1 ? " MATCH" : " MATCHES", "", result, sizeof(result));
+            }
+            fx::add(box_x, bar_y, box_w, 26);
+            draw_search_box(box_x, bar_y, box_w, query, searching, "SEARCH NOTES  CTRL+F", result, result_ok);
         }
         surface::draw_text(frame.x + 48, frame.y + 132,
                            "ENTER OPEN  N NEW  R RENAME  D DELETE  ESC BACK", MUTED, 1);
@@ -1609,11 +1667,14 @@ void draw_notes() {
             const std::size_t row_y = frame.y + 158 + row * 32;
             fx::add(frame.x + 40, row_y - 4, list_row_width(frame, list.count), 26);
             const bool highlighted = index == selected || marks.get(index);
+            const bool matched = name_matches(list.names[index], query);
             if (highlighted) {
                 surface::fill_pixel_rect(frame.x + 40, row_y - 4, list_row_width(frame, list.count), 26, {217, 238, 234});
+            } else if (matched) {
+                surface::fill_pixel_rect(frame.x + 40, row_y - 4, list_row_width(frame, list.count), 26, {255, 244, 200});
             }
             surface::draw_text(frame.x + 54, row_y, list.names[index],
-                               highlighted ? INK : MUTED, 1);
+                               highlighted || matched ? INK : MUTED, 1);
         }
         if (confirming_delete && list.count > 0) {
             char question[96];
@@ -1666,6 +1727,7 @@ void draw_notes() {
         if (is_close_click(frame, code)) return;
         if (code == 0x01) {
             if (confirming_delete) { confirming_delete = false; status = nullptr; continue; }
+            if (searching || query[0] != '\0') { searching = false; query[0] = '\0'; continue; }
             return;
         }
         std::optional<char> character = drag_character;
@@ -1676,6 +1738,10 @@ void draw_notes() {
             if (confirming_delete) {
                 if (in_rect(cx, cy, bar_x + 108, bar_y, 64, 26)) character = 'y';
                 else if (in_rect(cx, cy, bar_x + 180, bar_y, 56, 26)) character = 'n';
+            } else if ([&] { std::size_t bx = 0, bw = 0;
+                             search_box_rect(frame.x, bar_x, text_length("PICK A NOTE"), bx, bw);
+                             return in_rect(cx, cy, bx, bar_y, bw, 26); }()) {
+                searching = true;
             } else if (in_rect(cx, cy, bar_x, bar_y, 56, 26)) {
                 character = '\n';
             } else if (in_rect(cx, cy, bar_x + 64, bar_y, 48, 26)) {
@@ -1685,6 +1751,7 @@ void draw_notes() {
             } else if (in_rect(cx, cy, bar_x + 204, bar_y, 48, 26)) {
                 character = 'd';
             } else if (!list_scrollbar_click(frame, cx, cy, list.count, first_visible, selected)) {
+                searching = false;               // a click elsewhere leaves the search box
                 // A click on a row selects it; clicking the selected row opens it.
                 for (std::size_t row = 0; row < visible; ++row) {
                     if (in_rect(cx, cy, frame.x + 40, frame.y + 158 + row * 32 - 4, list_row_width(frame, list.count), 26)) {
@@ -1763,14 +1830,46 @@ void draw_notes() {
             if (!confirming_delete) list_wheel(code, list.count, first_visible, selected);
         } else if (auto arrow = input::decode_arrow_key(code)) {
             // Up/Down move the selection like W/S, Right opens like Enter.
-            if (*arrow == input::ArrowKey::Up) character = 'w';
+            if (searching && !confirming_delete) {   // while searching they step through the matches
+                search_step = *arrow == input::ArrowKey::Up ? -1 : *arrow == input::ArrowKey::Down ? 1 : 0;
+            } else if (*arrow == input::ArrowKey::Up) character = 'w';
             else if (*arrow == input::ArrowKey::Down) character = 's';
             else if (*arrow == input::ArrowKey::Right) character = '\n';
         } else {
             character = input::scancode_to_ascii(code);
         }
+        if (search_step != 0) {
+            const int step = search_step;
+            search_step = 0;
+            for (std::size_t n = 1; n <= list.count && query[0] != '\0'; ++n) {
+                const std::size_t i = step > 0 ? (selected + n) % list.count
+                                               : (selected + list.count * 2 - n) % list.count;
+                if (name_matches(list.names[i], query)) { selected = i; marks.clear(); break; }
+            }
+            continue;
+        }
         if (!character) continue;
         const char key = *character;
+        if (!confirming_delete && key == input::KEY_FIND) { searching = true; continue; }
+        if (!confirming_delete && !searching && key == '/') { searching = true; continue; }
+        if (!confirming_delete && searching) {
+            const std::size_t length = text_length(query);
+            if (key == '\n') {
+                searching = false;                // Enter opens the match that is selected
+                query[0] = '\0';
+            } else {
+                if (key == '\b') {
+                    if (length > 0) query[length - 1] = '\0';
+                    else searching = false;
+                } else if (key >= 32 && key < 127 && length + 1 < sizeof(query)) {
+                    query[length] = key;
+                    query[length + 1] = '\0';
+                }
+                for (std::size_t i = 0; i < list.count && query[0] != '\0'; ++i)
+                    if (name_matches(list.names[i], query)) { selected = i; marks.clear(); break; }
+                continue;
+            }
+        }
         if (key == input::KEY_SELECT_ALL) {
             if (!confirming_delete) marks.select_all(list.count);
             continue;
@@ -2416,6 +2515,27 @@ const char* delete_marked(const char* dir, const selection::Marks& marks, std::s
                          kept ? " - SOME KEPT (NOT EMPTY OR SYSTEM)" : "");
 }
 
+// How many entries of `dir` match, and the first match at or after `from`
+// (going forward or back, wrapping round). `none` when nothing matches.
+constexpr std::size_t NO_MATCH = static_cast<std::size_t>(-1);
+std::size_t count_matches(const char* dir, std::size_t count, const char* query) {
+    std::size_t found = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        FS::DirectoryEntry entry{};
+        if (FS::directory_entry(dir, i, entry) && name_matches(entry.name, query)) ++found;
+    }
+    return found;
+}
+std::size_t find_match(const char* dir, std::size_t count, const char* query,
+                       std::size_t from, bool forward) {
+    for (std::size_t step = 0; step < count; ++step) {
+        const std::size_t i = forward ? (from + step) % count : (from + count - step) % count;
+        FS::DirectoryEntry entry{};
+        if (FS::directory_entry(dir, i, entry) && name_matches(entry.name, query)) return i;
+    }
+    return NO_MATCH;
+}
+
 char g_files_start[48] = "/";   // folder Files opens in (the desktop sets it)
 
 void draw_file_manager() {
@@ -2430,6 +2550,9 @@ void draw_file_manager() {
     bool drag_moved = false;
     bool pending_open = false;         // pressed the selected row: opens on release unless dragged
     std::size_t drag_anchor = 0;
+    bool searching = false;            // the search box has the keyboard
+    char query[24] = {};               // what was typed in it
+    int search_step = 0;               // Up/Down while searching: -1 / +1
     char current_directory[48] = "/";
     for (std::size_t i = 0; i < sizeof(current_directory); ++i) current_directory[i] = g_files_start[i];
     for (std::size_t i = 0; i < sizeof(g_files_start); ++i) g_files_start[i] = i == 0 ? '/' : '\0';
@@ -2455,6 +2578,8 @@ void draw_file_manager() {
             }
             if (!same) {
                 marks.clear();
+                searching = false;               // a search belongs to the folder it was typed in
+                query[0] = '\0';
                 for (std::size_t i = 0; i < sizeof(marks_dir); ++i) marks_dir[i] = current_directory[i];
             }
         }
@@ -2474,6 +2599,18 @@ void draw_file_manager() {
             draw_button(bar_x, bar_y, 56, "UP");
             draw_button(bar_x + 68, bar_y, 64, "OPEN");
             draw_button(bar_x + 144, bar_y, 56, "DEL");
+            std::size_t box_x = 0, box_w = 0;
+            search_box_rect(frame.x, bar_x, text_length(current_directory), box_x, box_w);
+            char result[20] = {};
+            bool result_ok = true;
+            if (query[0] != '\0') {
+                const std::size_t found = count_matches(current_directory, count, query);
+                result_ok = found > 0;
+                if (found == 0) { const char* none = "NO MATCH"; for (std::size_t i = 0; none[i]; ++i) result[i] = none[i]; }
+                else count_message(found, found == 1 ? " MATCH" : " MATCHES", "", result, sizeof(result));
+            }
+            fx::add(box_x, bar_y, box_w, 26);
+            draw_search_box(box_x, bar_y, box_w, query, searching, "SEARCH FILES  CTRL+F", result, result_ok);
         }
         if (!previewing) {
             surface::draw_text(frame.x + 48, frame.y + 132,
@@ -2531,12 +2668,16 @@ void draw_file_manager() {
                 const std::size_t row_y = frame.y + 158 + row * 32;
                 fx::add(frame.x + 40, row_y - 4, frame.width - (count > 8 ? 108 : 80), 26);
                 const bool highlighted = entry_index == selected || marks.get(entry_index);
+                const bool matched = name_matches(entry.name, query);
                 if (highlighted) {
                     surface::fill_pixel_rect(frame.x + 40, row_y - 4,
                                              frame.width - (count > 8 ? 108 : 80), 26, {217, 238, 234});
+                } else if (matched) {
+                    surface::fill_pixel_rect(frame.x + 40, row_y - 4,
+                                             frame.width - (count > 8 ? 108 : 80), 26, {255, 244, 200});
                 }
                 surface::draw_text(frame.x + 54, row_y, entry.name,
-                                   highlighted ? INK : MUTED, 1);
+                                   highlighted || matched ? INK : MUTED, 1);
                 surface::draw_text(frame.x + frame.width - (count > 8 ? 164 : 136), row_y,
                                    entry.is_directory ? "FOLDER" : "FILE",
                                    entry.is_directory ? TEAL : MUTED, 1);
@@ -2579,6 +2720,12 @@ void draw_file_manager() {
                 scancode == 0x01 || scancode == input::SC_REDRAW ||
                 scancode == input::SC_WHEEL_UP || scancode == input::SC_WHEEL_DOWN) break;
             if (auto arrow = input::decode_arrow_key(scancode)) {
+                if (searching && !previewing) {          // arrows step through the matches
+                    search_step = *arrow == input::ArrowKey::Up ? -1
+                                : *arrow == input::ArrowKey::Down ? 1 : 0;
+                    scancode = 0;
+                    break;
+                }
                 // Up/Down move the selection like W/S. Left goes up a folder
                 // (Backspace) and Right opens (Enter). Right is not mapped to
                 // 'D', which deletes.
@@ -2655,6 +2802,21 @@ void draw_file_manager() {
             continue;
         }
         if (is_close_click(frame, scancode)) return;
+        if (search_step != 0) {
+            const int step = search_step;
+            search_step = 0;
+            if (query[0] != '\0' && count > 0) {
+                const std::size_t start = step > 0 ? selected + 1 : selected + count - 1;
+                const std::size_t hit = find_match(current_directory, count, query, start % count, step > 0);
+                if (hit != NO_MATCH) { selected = hit; marks.clear(); }
+            }
+            continue;
+        }
+        if (scancode == 0x01 && !previewing && (searching || query[0] != '\0')) {
+            searching = false;                   // Esc first clears the search, then closes the folder
+            query[0] = '\0';
+            continue;
+        }
         if (scancode == 0x01) {
             if (previewing) previewing = false;
             else if (current_directory[0] == '/' && current_directory[1] == '\0') return;
@@ -2666,8 +2828,12 @@ void draw_file_manager() {
         if (scancode == input::SC_MOUSE_CLICK) {
             const int cx = input::last_click_x();
             const int cy = input::last_click_y();
+            std::size_t box_x = 0, box_w = 0;
+            search_box_rect(frame.x, bar_x, text_length(current_directory), box_x, box_w);
             if (previewing) {
                 if (in_rect(cx, cy, bar_x + 144, bar_y, 56, 26)) character = '\n';
+            } else if (in_rect(cx, cy, box_x, bar_y, box_w, 26)) {
+                searching = true;
             } else if (in_rect(cx, cy, bar_x, bar_y, 56, 26)) {
                 character = '\b';
             } else if (in_rect(cx, cy, bar_x + 68, bar_y, 64, 26)) {
@@ -2677,6 +2843,7 @@ void draw_file_manager() {
             } else if (list_scrollbar_click(frame, cx, cy, count, first_visible, selected)) {
                 // scrolled
             } else {
+                searching = false;               // a click elsewhere leaves the search box
                 // A click on a row selects it; clicking the selected row opens it.
                 const std::size_t shown = count - first_visible < 8 ? count - first_visible : 8;
                 for (std::size_t row = 0; row < shown; ++row) {
@@ -2704,6 +2871,34 @@ void draw_file_manager() {
             }
         }
         if (!character) continue;
+        if (!previewing && *character == input::KEY_FIND) { searching = true; continue; }
+        if (!previewing && !searching && *character == '/') { searching = true; continue; }
+        if (!previewing && searching) {
+            const char c = *character;
+            const std::size_t length = text_length(query);
+            if (c == '\n') {
+                searching = false;               // Enter opens the match that is selected
+                query[0] = '\0';
+            } else if (c == '\b') {
+                if (length > 0) query[length - 1] = '\0';
+                else searching = false;
+                if (query[0] != '\0' && count > 0) {
+                    const std::size_t hit = find_match(current_directory, count, query, 0, true);
+                    if (hit != NO_MATCH) { selected = hit; marks.clear(); }
+                }
+                continue;
+            } else {
+                if (c >= 32 && c < 127 && length + 1 < sizeof(query)) {
+                    query[length] = c;
+                    query[length + 1] = '\0';
+                    if (count > 0) {
+                        const std::size_t hit = find_match(current_directory, count, query, 0, true);
+                        if (hit != NO_MATCH) { selected = hit; marks.clear(); }
+                    }
+                }
+                continue;
+            }
+        }
         if (*character == input::KEY_SELECT_ALL) {
             if (!previewing) marks.select_all(count);
             continue;

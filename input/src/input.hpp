@@ -52,6 +52,7 @@ constexpr char KEY_COPY = 3;
 constexpr char KEY_PASTE = 22;
 constexpr char KEY_CUT = 24;
 constexpr char KEY_SELECT_ALL = 1;   // Ctrl+A
+constexpr char KEY_FIND = 6;         // Ctrl+F: search
 // Formatting shortcuts for the Notes editor. Codes are the usual control
 // characters, except italic: Ctrl+I would be 9, which is the Tab key.
 constexpr char KEY_BOLD = 2;         // Ctrl+B
