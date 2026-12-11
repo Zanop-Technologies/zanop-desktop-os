@@ -69,6 +69,8 @@ def main() -> None:
         "// Source: assets/cards/*.svg, rasterised by assets/cards/build_cards.py.",
         "// Card faces carry baked-in suit/rank artwork; the solitaire game blits",
         "// them directly. Index order matches SolState: suit*13 + (rank - 1).",
+        "namespace cards {",
+        "",
         f"inline constexpr unsigned int CARD_W = {CARD_W};",
         f"inline constexpr unsigned int CARD_H = {CARD_H};",
         f"inline constexpr unsigned int CARD_GLYPH_W = {GLYPH_W};",
@@ -92,6 +94,8 @@ def main() -> None:
                 f"CARD_GLYPH_{index}",
                 render(f"{rank}-of-{suit}-glyph", GLYPH_W, GLYPH_H),
                 f"[{GLYPH_W * GLYPH_H * 3}]"))
+    # The arrays must be defined before the tables that point at them.
+    parts += faces + glyphs
     parts += ["// One flat array of pointers keeps the game loop simple."]
     parts.append(
         "inline constexpr const unsigned char* const CARD_FACE_RGB[52] = {\n    "
@@ -99,7 +103,7 @@ def main() -> None:
     parts.append(
         "inline constexpr const unsigned char* const CARD_GLYPH_RGB[52] = {\n    "
         + ",\n    ".join(f"CARD_GLYPH_{i}" for i in range(52)) + "\n};")
-    parts += faces + glyphs
+    parts += ["", "} // namespace cards"]
     OUTPUT.write_text("\n".join(parts) + "\n", encoding="ascii")
     print(f"wrote {OUTPUT}: 52 faces + back + empty + 52 corner glyphs")
 
