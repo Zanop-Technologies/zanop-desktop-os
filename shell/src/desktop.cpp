@@ -41,7 +41,8 @@ constexpr DesktopTile TILES_NOT_INSTALLED[] = {
     {"clock",    32,  86},
     {"calc",     32, 174},
     {"snake",    32, 262},
-    {"notes",    32, 350},
+    {"solitaire", 32, 350},
+    {"notes",    32, 438},
     {"setup",   132,  86},   // install shortcut
     {"files",   132, 174},
     {"settings",132, 262},
@@ -51,7 +52,8 @@ constexpr DesktopTile TILES_INSTALLED[] = {
     {"clock",    32,  86},
     {"calc",     32, 174},
     {"snake",    32, 262},
-    {"notes",    32, 350},
+    {"solitaire", 32, 350},
+    {"notes",    32, 438},
     {"files",   132,  86},
     {"settings",132, 174},
     {"terminal",132, 262},
@@ -59,9 +61,9 @@ constexpr DesktopTile TILES_INSTALLED[] = {
 
 constexpr char PINS_PATH[] = "/system/PINS.CFG";
 constexpr std::size_t PIN_COUNT = sizeof(TILES_NOT_INSTALLED) / sizeof(TILES_NOT_INSTALLED[0]);
-static_assert(PIN_COUNT == 8);
+static_assert(PIN_COUNT == 9);   // 4 games/general + setup + files + settings + terminal
 constexpr unsigned ALL_PINS = (1u << PIN_COUNT) - 1;
-constexpr unsigned SETUP_PIN = 1u << 4;
+constexpr unsigned SETUP_PIN = 1u << 4;   // 'setup' is the 5th tile in TILES_NOT_INSTALLED
 unsigned pin_mask = ALL_PINS;
 DesktopTile visible_tiles[PIN_COUNT];
 unsigned tile_marks = 0;     // bit n: the n-th visible tile is selected
@@ -106,6 +108,7 @@ const std::uint8_t* icon_for_app(const char* app) {
     if (app[0] == 'c' && app[1] == 'l') return ICON_CLOCK_RGB;
     if (app[0] == 'c') return ICON_CALCULATOR_RGB;
     if (app[0] == 's' && app[1] == 'n') return ICON_SNAKE_RGB;
+    if (app[0] == 's' && app[1] == 'o') return ICON_SOLITAIRE_RGB;
     if (app[0] == 'n') return ICON_NOTES_RGB;
     if (app[0] == 'f') return ICON_FILE_EXPLORER_RGB;
     if (app[0] == 't') return ICON_LAUNCHER_RGB;
@@ -116,6 +119,7 @@ const char* label_for_app(const char* app) {
     if (app[0] == 'c' && app[1] == 'l') return "CLOCK";
     if (app[0] == 'c') return "CALC";
     if (app[0] == 's' && app[1] == 'n') return "SNAKE";
+    if (app[0] == 's' && app[1] == 'o') return "SOLITAIRE";
     if (app[0] == 'n') return "NOTES";
     if (app[0] == 'f') return "FILES";
     if (app[0] == 't') return "TERMINAL";
@@ -286,10 +290,10 @@ const char* const* desktop_apps(std::size_t& count) {
     // needs "every app, once each" -- tile order is what the pointer hit-test
     // in mod.cpp walks.
     static const char* not_installed[] = {
-        "clock", "calc", "snake", "notes", "setup", "files", "settings", "terminal"
+        "clock", "calc", "snake", "solitaire", "notes", "setup", "files", "settings", "terminal"
     };
     static const char* installed[] = {
-        "clock", "calc", "snake", "notes", "files", "settings", "terminal"
+        "clock", "calc", "snake", "solitaire", "notes", "files", "settings", "terminal"
     };
     if (install_shortcut_removed) {
         count = sizeof(installed) / sizeof(installed[0]);

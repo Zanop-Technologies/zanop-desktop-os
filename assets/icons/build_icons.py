@@ -17,6 +17,7 @@ ICONS = (
     ("file-explorer", "ICON_FILE_EXPLORER_RGB"),
     ("launcher", "ICON_LAUNCHER_RGB"),
     ("settings", "ICON_SETUP_RGB"),
+    ("solitaire", "ICON_SOLITAIRE_RGB"),
 )
 
 
