@@ -103,6 +103,7 @@ std::optional<char> scancode_to_ascii(std::uint8_t code) {
             if (lower == 'v') return KEY_PASTE;
             if (lower == 'x') return KEY_CUT;
             if (lower == 'a') return KEY_SELECT_ALL;
+            if (lower == 'f') return KEY_FIND;
             if (lower == 'b') return KEY_BOLD;
             if (lower == 'i') return KEY_ITALIC;
             if (lower == 'u') return KEY_UNDERLINE;
