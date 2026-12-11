@@ -75,9 +75,14 @@ BUILD_DIR := build
 # `memcpy` symbols as the real compositor/src/surface.cpp, so linking
 # both fails with multiple-definition errors. The desktop-side file
 # is the live one -- it is the copy carrying the new fonts.
-KERNEL_SRC_CPP := $(shell find $(KERNEL_DIR)/src -name '*.cpp' ! -name 'main.cpp' ! -name 'compositor_surface.cpp' ! -path '*/shell/shell.cpp' ! -path '*/memory/mod.cpp')
+KERNEL_SRC_CPP := $(shell find $(KERNEL_DIR)/src -name '*.cpp' ! -name 'main.cpp' ! -name 'compositor_surface.cpp' ! -path '*/shell/shell.cpp' ! -path '*/memory/mod.cpp' ! -path '*/no_gui/login_screen_stub.cpp')
 KERNEL_SRC_MAIN := $(KERNEL_DIR)/src/main.cpp
 KERNEL_SRC_ASM  := $(KERNEL_DIR)/src/arch/x86_64/boot.asm
+# Scheduler/timer IRQ stubs referenced by idt.cpp (zanop_timer_stub) and
+# process.cpp (zanop_switch_context). Without these objects the desktop
+# link fails with undefined references.
+KERNEL_SCHED_ASM := $(KERNEL_DIR)/src/arch/x86_64/timer.asm $(KERNEL_DIR)/src/scheduler.asm
+KERNEL_SCHED_OBJ := $(BUILD_DIR)/kernel/timer_asm.o $(BUILD_DIR)/kernel/scheduler_asm.o
 
 # Ring-3 syscall/usermode entry stubs: usermode.cpp references these nasm
 # symbols (zanop_syscall_entry, zanop_enter_user, ...), and the kernel's
@@ -91,9 +96,12 @@ USERMODE_ASM_OBJ := $(BUILD_DIR)/kernel/usermode_asm.o
 # Add new folders to this list by hand as they become buildable.
 DESKTOP_SRC_CPP := $(shell find compositor shell input loader boot login -name '*.cpp' 2>/dev/null) installer/src/gui.cpp
 ICON_HEADER := shell/src/embedded_icons.hpp
+# First-boot logo header: generated from assets/bootloader-logo/, used by
+# boot/src/boot.cpp (animation + first-boot choice menu).
+LOGO_HEADER := assets/bootloader-logo/embedded_logo.hpp
 ICON_ASSETS := assets/icons/clock.svg assets/icons/calculator.svg \
 	assets/icons/snake.svg assets/icons/notes.svg assets/icons/file-explorer.svg \
-	assets/icons/settings.svg assets/icons/launcher.svg
+	assets/icons/settings.svg assets/icons/launcher.svg assets/icons/solitaire.svg
 # The graphical installer is included directly; the older text installer
 # and its optional generated font are deliberately not part of this build.
 
@@ -108,7 +116,7 @@ FATFS_C_OBJ := $(BUILD_DIR)/kernel/fs/fatfs/ff.o $(BUILD_DIR)/kernel/fs/fatfs/ff
 KERNEL_OBJ_CPP := $(patsubst $(KERNEL_DIR)/src/%.cpp,$(BUILD_DIR)/kernel/%.o,$(KERNEL_SRC_CPP) $(KERNEL_SRC_MAIN))
 DESKTOP_OBJ_CPP := $(patsubst %.cpp,$(BUILD_DIR)/desktop/%.o,$(DESKTOP_SRC_CPP))
 OBJ_CPP := $(KERNEL_OBJ_CPP) $(DESKTOP_OBJ_CPP) $(FATFS_C_OBJ)
-OBJ_ASM := $(BUILD_DIR)/boot.o $(USERMODE_ASM_OBJ)
+OBJ_ASM := $(BUILD_DIR)/boot.o $(USERMODE_ASM_OBJ) $(KERNEL_SCHED_OBJ)
 
 KERNEL_BIN := $(BUILD_DIR)/zanop-desktop-os.bin
 PAYLOAD_ISO_ROOT := $(BUILD_DIR)/payload/iso
@@ -162,18 +170,28 @@ $(GLYPH_HEADER): assets/fonts/build_fonts.py $(FONT_ASSETS)
 
 $(VGA_FONT_HEADER): installer/tools/ttf_to_vga_font.py assets/fonts/MONO.ttf
 	$(ICON_PYTHON) installer/tools/ttf_to_vga_font.py assets/fonts/MONO.ttf $@
+$(LOGO_HEADER): assets/bootloader-logo/build_logo.py assets/bootloader-logo/bootloadlogo.png
+	$(ICON_PYTHON) assets/bootloader-logo/build_logo.py
 
 # Recompile the compositor whenever its generated glyph data changes.
 $(BUILD_DIR)/desktop/compositor/src/surface.o: $(GLYPH_HEADER)
 $(BUILD_DIR)/kernel/installer_installer.o: | $(VGA_FONT_HEADER)
 
 $(BUILD_DIR)/desktop/shell/src/desktop.o $(BUILD_DIR)/desktop/shell/src/taskbar.o: $(ICON_HEADER)
+# Recompile the boot animation whenever the embedded logo changes.
+$(BUILD_DIR)/desktop/boot/src/boot.o: $(LOGO_HEADER)
 
 $(BUILD_DIR)/boot.o: $(KERNEL_DIR)/src/arch/x86_64/boot.asm
 	@mkdir -p $(BUILD_DIR)
 	$(AS) $(ASFLAGS) $< -o $@
 
 $(USERMODE_ASM_OBJ): $(KERNEL_DIR)/src/arch/x86_64/usermode.asm
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) $< -o $@
+$(BUILD_DIR)/kernel/timer_asm.o: $(KERNEL_DIR)/src/arch/x86_64/timer.asm
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) $< -o $@
+$(BUILD_DIR)/kernel/scheduler_asm.o: $(KERNEL_DIR)/src/scheduler.asm
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) $< -o $@
 

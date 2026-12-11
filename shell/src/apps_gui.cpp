@@ -13,6 +13,7 @@
 #include "wifi.hpp"
 #include "notes_files.hpp"
 #include "clipboard.hpp"
+#include "embedded_cards.hpp"
 #include "terminal_font.hpp"
 #include "../../compositor/src/surface.hpp"
 #include "../../input/src/input.hpp"
@@ -3716,11 +3717,397 @@ void draw_about() {
     }
 }
 
+// -- SOLITAIRE (Klondike, draw-three simplified to draw-one) ----------------
+
+struct Card {
+    std::uint8_t suit;    // 0 spades, 1 hearts, 2 clubs, 3 diamonds
+    std::uint8_t rank;    // 1..13 (A..K)
+    bool face_up;
+};
+
+constexpr int SOL_TABLEAU = 7;
+constexpr int SOL_FOUNDATIONS = 4;
+constexpr int SOL_DECK = 52;
+constexpr int SOL_MAX_PILE = 19;   // worst case tableau length (6 hidden + 13 run)
+
+struct SolState {
+    Card deck[SOL_DECK];
+    Card stock[SOL_DECK];   int stock_top;    // index of the last card in stock, -1 empty
+    Card waste[SOL_DECK];   int waste_top;
+    Card foundation[SOL_FOUNDATIONS][13]; int foundation_count[SOL_FOUNDATIONS];
+    Card tableau[SOL_TABLEAU][SOL_MAX_PILE]; int tableau_count[SOL_TABLEAU];
+    int selected;           // what a click picked: -1 none
+    char selected_from;     // 'w' waste, 't' tableau
+    int selected_col;
+    int selected_index;     // tableau: index of first card of the moving run
+    unsigned moves;
+    bool won;
+};
+
+// xorshift: no libc rand() in a freestanding build.
+std::uint32_t sol_rng_state = 0x2A5F31C1u;
+std::uint32_t sol_rand() {
+    sol_rng_state ^= sol_rng_state << 13;
+    sol_rng_state ^= sol_rng_state >> 17;
+    sol_rng_state ^= sol_rng_state << 5;
+    return sol_rng_state;
+}
+
+void sol_new_game(SolState& s) {
+    int index = 0;
+    for (int suit = 0; suit < 4; ++suit)
+        for (int rank = 1; rank <= 13; ++rank)
+            s.deck[index++] = Card{static_cast<std::uint8_t>(suit),
+                                   static_cast<std::uint8_t>(rank), false};
+    for (int i = SOL_DECK - 1; i > 0; --i) {          // Fisher-Yates
+        const int j = static_cast<int>(sol_rand() % static_cast<unsigned>(i + 1));
+        const Card tmp = s.deck[i]; s.deck[i] = s.deck[j]; s.deck[j] = tmp;
+    }
+    // Deal the tableau: column c gets c+1 cards, the last one face up.
+    int cursor = 0;
+    for (int col = 0; col < SOL_TABLEAU; ++col) {
+        for (int row = 0; row <= col; ++row) {
+            s.tableau[col][row] = s.deck[cursor];
+            s.tableau[col][row].face_up = row == col;
+            ++cursor;
+        }
+        s.tableau_count[col] = col + 1;
+    }
+    s.stock_top = -1;
+    for (; cursor < SOL_DECK; ++cursor) s.stock[++s.stock_top] = s.deck[cursor];
+    s.waste_top = -1;
+    for (int f = 0; f < SOL_FOUNDATIONS; ++f) s.foundation_count[f] = 0;
+    s.selected = -1;
+    s.selected_from = 0;
+    s.selected_col = -1;
+    s.selected_index = -1;
+    s.moves = 0;
+    s.won = false;
+}
+
+// Card face colours: spades/clubs ink, hearts/diamonds coral-red.
+Color sol_card_color(const Card& card) {
+    return (card.suit == 1 || card.suit == 3) ? Color{196, 62, 58} : Color{29, 48, 58};
+}
+// (rank/suit text helpers retained for the status line and About text; the
+// card faces themselves are blitted bitmaps now -- see sol_draw_card.)
+const char* sol_rank_text(std::uint8_t rank) {
+    static const char* names[] = {"A", "2", "3", "4", "5", "6", "7", "8",
+                                  "9", "10", "J", "Q", "K"};
+    return names[rank - 1];
+}
+char sol_suit_glyph(std::uint8_t suit) {
+    // The compositor's fonts lack real suit glyphs, so each suit gets a letter
+    // mark that is unambiguous together with the card colour.
+    return suit == 0 ? 'S' : suit == 1 ? 'H' : suit == 2 ? 'C' : 'D';
+}
+
+void sol_draw_card(std::size_t x, std::size_t y, const Card& card, bool highlighted) {
+    const std::size_t w = cards::CARD_W, h = cards::CARD_H;
+    surface::fill_pixel_rect(x + 2, y + 3, w, h, {180, 190, 198});   // drop shadow
+    if (!card.face_up) {                      // card back: teal lattice art
+        surface::draw_rgb_bitmap(x, y, w, h, cards::CARD_BACK_RGB);
+        return;
+    }
+    // Faces carry baked-in suit/rank artwork (CC0, assets/cards/*.svg), so a
+    // face-up card is a straight blit of its deck-index bitmap.
+    const std::size_t index = card.suit * 13u + static_cast<unsigned>(card.rank) - 1u;
+    surface::draw_rgb_bitmap(x, y, w, h, cards::CARD_FACE_RGB[index]);
+    if (highlighted) {
+        // Selection glow: 2px gold border drawn over the blitted face.
+        surface::fill_pixel_rect(x, y, w, 2, {236, 174, 92});
+        surface::fill_pixel_rect(x, y + h - 2, w, 2, {236, 174, 92});
+        surface::fill_pixel_rect(x, y, 2, h, {236, 174, 92});
+        surface::fill_pixel_rect(x + w - 2, y, 2, h, {236, 174, 92});
+    }
+}
+
+void sol_draw_empty(std::size_t x, std::size_t y) {
+    surface::draw_rgb_bitmap(x, y, cards::CARD_W, cards::CARD_H, cards::CARD_EMPTY_RGB);
+}
+
+// Can `card` legally sit on top of foundation `f`? (same suit, next rank up;
+// an empty foundation only takes an ace)
+bool sol_foundation_ok(const SolState& s, int f, const Card& card) {
+    const int count = s.foundation_count[f];
+    if (count == 0) return card.rank == 1;
+    const Card& top = s.foundation[f][count - 1];
+    return top.suit == card.suit && card.rank == top.rank + 1;
+}
+
+// Can `card` legally drop on the current top of tableau column `col`?
+bool sol_tableau_ok(const SolState& s, int col, const Card& card) {
+    const int count = s.tableau_count[col];
+    if (count == 0) return card.rank == 13;   // only kings start an empty column
+    const Card& top = s.tableau[col][count - 1];
+    if (!top.face_up) return false;
+    const bool card_red = card.suit == 1 || card.suit == 3;
+    const bool top_red = top.suit == 1 || top.suit == 3;
+    return card_red != top_red && card.rank == top.rank - 1;
+}
+
+void sol_check_win(SolState& s) {
+    for (int f = 0; f < SOL_FOUNDATIONS; ++f)
+        if (s.foundation_count[f] != 13) return;
+    s.won = true;
+}
+
+void draw_solitaire() {
+    static SolState s;                          // the game lives while the app is open
+    sol_new_game(s);
+
+    AppFrame frame = draw_frame("SOLITAIRE", "CLICK A CARD THEN ITS TARGET - N NEW DEAL");
+    constexpr std::size_t CARD_W = 56, CARD_H = 78;
+    constexpr std::size_t GAP = 10;
+
+    std::size_t stock_x = 0, waste_x = 0, found_x[4] = {}, tab_x[SOL_TABLEAU] = {};
+    std::size_t top_y = 0, tab_y = 0;
+    auto layout = [&]() {
+        stock_x = frame.x + 24;
+        waste_x = stock_x + CARD_W + GAP;
+        top_y = frame.y + 100;
+        for (int f = 0; f < SOL_FOUNDATIONS; ++f)
+            found_x[f] = frame.x + frame.width - 24 - (SOL_FOUNDATIONS - f) * (CARD_W + GAP) + GAP;
+        tab_y = top_y + CARD_H + 22;
+        for (int col = 0; col < SOL_TABLEAU; ++col)
+            tab_x[col] = frame.x + 24 + col * (CARD_W + 12);
+    };
+    layout();
+
+    auto repaint = [&]() {
+        // Stock (shows a card back while cards remain) and waste (top 3 fanned).
+        if (s.stock_top >= 0) {
+            Card back{}; back.face_up = false;
+            sol_draw_card(stock_x, top_y, back, false);
+        } else {
+            sol_draw_empty(stock_x, top_y);
+        }
+        for (int k = 0; k < 3; ++k) {
+            const int index = s.waste_top - 2 + k;
+            if (index >= 0)
+                sol_draw_card(waste_x + k * 14, top_y, s.waste[index],
+                              s.selected_from == 'w' && index == s.waste_top);
+            else
+                sol_draw_empty(waste_x + k * 14, top_y);
+        }
+        for (int f = 0; f < SOL_FOUNDATIONS; ++f) {
+            const int count = s.foundation_count[f];
+            if (count == 0) sol_draw_empty(found_x[f], top_y);
+            else sol_draw_card(found_x[f], top_y, s.foundation[f][count - 1], false);
+        }
+        for (int col = 0; col < SOL_TABLEAU; ++col) {
+            std::size_t y = tab_y;
+            for (int i = 0; i < s.tableau_count[col]; ++i) {
+                const Card& card = s.tableau[col][i];
+                sol_draw_card(tab_x[col], y, card,
+                              s.selected_from == 't' && s.selected_col == col && i >= s.selected_index);
+                y += card.face_up ? 22 : 8;
+            }
+            if (s.tableau_count[col] == 0) sol_draw_empty(tab_x[col], tab_y);
+        }
+        char moves_label[24] = "MOVES ";
+        draw_integer(static_cast<int>(s.moves), moves_label + 6, sizeof(moves_label) - 6);
+        surface::fill_pixel_rect(frame.x + 24, frame.y + frame.height - 48, 150, 20, PANEL);
+        surface::draw_text(frame.x + 24, frame.y + frame.height - 48, moves_label, MUTED, 1);
+        pointer::present();
+    };
+
+    // Hit-test helpers, shared by the click handler.
+    auto hit_top = [&](int x, int y, std::size_t px) {
+        return x >= static_cast<int>(px) && x < static_cast<int>(px + CARD_W) &&
+               y >= static_cast<int>(top_y) && y < static_cast<int>(top_y + CARD_H);
+    };
+    auto tableau_row = [&](int col, int y) {
+        // Which card of the column was clicked (the deepest face-up one wins).
+        int found = -1;
+        std::size_t cy = tab_y;
+        for (int i = 0; i < s.tableau_count[col]; ++i) {
+            const std::size_t step = s.tableau[col][i].face_up ? 22u : 8u;
+            if (y >= static_cast<int>(cy) && y < static_cast<int>(cy + CARD_H)) found = i;
+            cy += step;
+        }
+        return found;
+    };
+
+    auto draw_win = [&]() {
+        surface::fill_pixel_rect(frame.x + 40, frame.y + 150, frame.width - 80, 90, DARK);
+        surface::draw_text(frame.x + 88, frame.y + 176, "YOU WIN!", {238, 245, 248}, 3);
+        surface::draw_text(frame.x + 96, frame.y + 212, "PRESS N FOR A NEW DEAL", TEAL, 1);
+        pointer::present();
+    };
+
+    auto auto_move_to_foundation = [&]() {
+        bool moved = true;
+        while (moved && !s.won) {
+            moved = false;
+            // Waste top first, then tableau tops -- cheap greediness keeps the
+            // aces/twos flowing without the player grinding every card across.
+            if (s.waste_top >= 0) {
+                const Card& card = s.waste[s.waste_top];
+                for (int f = 0; f < SOL_FOUNDATIONS; ++f)
+                    if (sol_foundation_ok(s, f, card)) {
+                        s.foundation[f][s.foundation_count[f]++] = card;
+                        --s.waste_top;
+                        moved = true;
+                        break;
+                    }
+            }
+            for (int col = 0; col < SOL_TABLEAU && !moved; ++col) {
+                const int count = s.tableau_count[col];
+                if (count == 0) continue;
+                const Card& card = s.tableau[col][count - 1];
+                if (!card.face_up) continue;
+                for (int f = 0; f < SOL_FOUNDATIONS; ++f)
+                    if (sol_foundation_ok(s, f, card)) {
+                        s.foundation[f][s.foundation_count[f]++] = card;
+                        --s.tableau_count[col];
+                        if (s.tableau_count[col] > 0)
+                            s.tableau[col][s.tableau_count[col] - 1].face_up = true;
+                        moved = true;
+                        break;
+                    }
+            }
+        }
+        sol_check_win(s);
+    };
+
+    repaint();
+    while (true) {
+        auto code = wait_for_input(1000000);
+        if (code && (*code == 0x01 || is_close_click(frame, *code))) return;
+        if (code && *code == input::SC_REDRAW) {
+            frame = draw_frame("SOLITAIRE", "CLICK A CARD THEN ITS TARGET - N NEW DEAL");
+            layout();
+            repaint();
+            continue;
+        }
+        if (!code) continue;
+
+        const char ascii = input::scancode_to_ascii(*code).value_or(0);
+        if (ascii == 'n' || ascii == 'N') {
+            sol_new_game(s);
+            frame = draw_frame("SOLITAIRE", "CLICK A CARD THEN ITS TARGET - N NEW DEAL");
+            layout();
+            repaint();
+            continue;
+        }
+        if (s.won) { draw_win(); continue; }
+        if (*code != input::SC_MOUSE_CLICK) continue;
+        const int cx = input::last_click_x();
+        const int cy = input::last_click_y();
+
+        // 1) Stock: flip one card to the waste (clicking the empty stock re-deals it).
+        if (hit_top(cx, cy, stock_x)) {
+            if (s.stock_top < 0) {
+                for (int i = s.waste_top; i >= 0; --i) s.stock[++s.stock_top] = s.waste[i];
+                s.waste_top = -1;
+            } else {
+                s.waste[++s.waste_top] = s.stock[s.stock_top--];
+                s.waste[s.waste_top].face_up = true;
+            }
+            s.selected = -1; s.selected_from = 0;
+            ++s.moves;
+            repaint();
+            continue;
+        }
+
+        // 2) Second click: try to move the current selection onto a pile.
+        if (s.selected >= 0) {
+            bool acted = false;
+            for (int f = 0; f < SOL_FOUNDATIONS && !acted; ++f) {
+                if (!hit_top(cx, cy, found_x[f])) continue;
+                if (s.selected_from == 'w' && s.waste_top >= 0) {
+                    const Card& card = s.waste[s.waste_top];
+                    if (sol_foundation_ok(s, f, card)) {
+                        s.foundation[f][s.foundation_count[f]++] = card;
+                        --s.waste_top;
+                        acted = true;
+                    }
+                } else if (s.selected_from == 't') {
+                    const int count = s.tableau_count[s.selected_col];
+                    // Only a single top card may jump to a foundation.
+                    if (s.selected_index == count - 1) {
+                        const Card& card = s.tableau[s.selected_col][count - 1];
+                        if (sol_foundation_ok(s, f, card)) {
+                            s.foundation[f][s.foundation_count[f]++] = card;
+                            --s.tableau_count[s.selected_col];
+                            if (s.tableau_count[s.selected_col] > 0)
+                                s.tableau[s.selected_col][s.tableau_count[s.selected_col] - 1].face_up = true;
+                            acted = true;
+                        }
+                    }
+                }
+                break;
+            }
+            for (int col = 0; col < SOL_TABLEAU && !acted; ++col) {
+                if (tableau_row(col, cy) >= 0 ||
+                    (s.tableau_count[col] == 0 &&
+                     cx >= static_cast<int>(tab_x[col]) && cx < static_cast<int>(tab_x[col] + CARD_W) &&
+                     cy >= static_cast<int>(tab_y) && cy < static_cast<int>(tab_y + CARD_H))) {
+                    if (s.selected_from == 'w' && s.waste_top >= 0) {
+                        const Card& card = s.waste[s.waste_top];
+                        if (sol_tableau_ok(s, col, card)) {
+                            s.tableau[col][s.tableau_count[col]++] = card;
+                            --s.waste_top;
+                            acted = true;
+                        }
+                    } else if (s.selected_from == 't' && col != s.selected_col) {
+                        const int from = s.selected_col;
+                        const int run = s.tableau_count[from] - s.selected_index;
+                        // The run must already be a valid descending alternating
+                        // sequence (the game keeps it valid, but check anyway).
+                        const Card& first = s.tableau[from][s.selected_index];
+                        if (run > 0 && sol_tableau_ok(s, col, first)) {
+                            for (int i = 0; i < run; ++i)
+                                s.tableau[col][s.tableau_count[col]++] = s.tableau[from][s.selected_index + i];
+                            s.tableau_count[from] = s.selected_index;
+                            if (s.tableau_count[from] > 0)
+                                s.tableau[from][s.tableau_count[from] - 1].face_up = true;
+                            acted = true;
+                        }
+                    }
+                    break;
+                }
+            }
+            if (acted) {
+                ++s.moves;
+                auto_move_to_foundation();
+            }
+            s.selected = -1; s.selected_from = 0;
+            repaint();
+            if (s.won) draw_win();
+            continue;
+        }
+
+        // 3) First click: pick up the waste top or a face-up tableau run.
+        if (s.waste_top >= 0 && hit_top(cx, cy, waste_x + 28)) {   // topmost fan card
+            s.selected = s.waste_top; s.selected_from = 'w';
+            repaint();
+            continue;
+        }
+        bool picked = false;
+        for (int col = 0; col < SOL_TABLEAU && !picked; ++col) {
+            if (cx < static_cast<int>(tab_x[col]) || cx >= static_cast<int>(tab_x[col] + CARD_W)) continue;
+            const int row = tableau_row(col, cy);
+            if (row < 0) continue;
+            if (s.tableau[col][row].face_up) {
+                s.selected = row; s.selected_from = 't';
+                s.selected_col = col; s.selected_index = row;
+                picked = true;
+                repaint();
+            }
+            break;
+        }
+        if (picked) continue;
+    }
+}
+// -- end solitaire -----------------------------------------------------------
+
 // -- windows: apps that stay open (see windows.hpp) -------------------------------
 namespace {
 
 const char* const APP_NAMES[] = {"wifi", "about", "clock", "calc", "notes",
-                                 "files", "settings", "snake", "terminal"};
+                                 "files", "settings", "snake", "solitaire", "terminal"};
 
 // The one name for an app however it was launched ("notes", "n"...), or nullptr.
 const char* canonical_app(const char* n) {
@@ -3732,8 +4119,9 @@ const char* canonical_app(const char* n) {
     else if (n[0] == 'n') index = 4;
     else if (n[0] == 'f') index = 5;
     else if (n[0] == 's' && n[1] == 'e') index = 6;
+    else if (n[0] == 's' && n[1] == 'o') index = 8;
     else if (n[0] == 's') index = 7;
-    else if (n[0] == 't') index = 8;
+    else if (n[0] == 't') index = 9;
     return index < 0 ? nullptr : APP_NAMES[index];
 }
 
@@ -4042,6 +4430,7 @@ void run_app_body(const char* name) {
     else if (name[0] == 'n') draw_notes();
     else if (name[0] == 'f') draw_file_manager();
     else if (name[0] == 's' && name[1] == 'e') draw_settings();
+    else if (name[0] == 's' && name[1] == 'o') draw_solitaire();
     else if (name[0] == 's') draw_snake();
     else if (name[0] == 't') draw_terminal();
 }
