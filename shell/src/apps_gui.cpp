@@ -4,6 +4,7 @@
 #include "desktop.hpp"
 #include "taskbar.hpp"
 #include "legacy_shell.hpp"
+#include "menubar.hpp"
 #include "pointer.hpp"
 #include "selection.hpp"
 #include "note_format.hpp"
@@ -13,6 +14,8 @@
 #include "wifi.hpp"
 #include "notes_files.hpp"
 #include "clipboard.hpp"
+#include "drag_drop.hpp"
+#include "../../../zanop-kernel/src/fs/bastion.hpp"
 #include "embedded_cards.hpp"
 #include "terminal_font.hpp"
 #include "../../compositor/src/surface.hpp"
@@ -843,6 +846,9 @@ void notes_migrate_legacy() {
 }
 
 const char* paste_into(const char* dir);   // defined with the Files app below
+// Where a file dropped at (px, py) outside the Files window lands: the folder item
+// under it on the desktop, else the desktop folder. False off the desktop proper.
+bool desktop_drop_target(int px, int py, char* out, std::size_t capacity);
 const char* count_message(std::size_t n, const char* what, const char* tail = "",
                           char* buffer = nullptr, std::size_t capacity = 0);
 
@@ -2345,6 +2351,78 @@ const char* paste_into(const char* dir) {
                          first_error != nullptr ? " (SOME FAILED)" : "");
 }
 
+// True if the file system will let `path` and everything inside it be removed.
+// A move copies first and removes after, so this is asked before anything is
+// copied: a protected item would otherwise be left duplicated.
+bool tree_removable(const char* path, int depth) {
+    if (FS::Bastion::root_immutable() || FS::Bastion::path_sealed(path)) return false;
+    if (!FS::is_directory(path)) return true;
+    if (depth > 5) return false;
+    const std::size_t count = FS::directory_entry_count(path);
+    for (std::size_t i = 0; i < count; ++i) {
+        FS::DirectoryEntry entry{};
+        char child[48];
+        if (!FS::directory_entry(path, i, entry) || !append_path(child, sizeof(child), path, entry.name) ||
+            !tree_removable(child, depth + 1)) return false;
+    }
+    return true;
+}
+
+// Moves one file or folder (`src`) into the folder `dir`: copies it there, then
+// removes the original. Nothing is replaced: an item with the same name stops it.
+const char* move_entry(const char* dir, const char* src, bool src_is_dir) {
+    using namespace clipboard;
+    const drag_drop::Verdict verdict = drag_drop::check_move(src, src_is_dir, dir);
+    if (verdict != drag_drop::Verdict::Ok) return drag_drop::refusal(verdict);
+    if (!path_exists(src)) return "!THE ITEM IS GONE";
+    if (entry_exists(dir, base_name(src))) return "!SOMETHING WITH THAT NAME IS ALREADY THERE";
+    if (!tree_removable(src, 0)) return "!PROTECTED: THE FILE SYSTEM WILL NOT LET IT BE MOVED";
+    char target[48];
+    if (!append_path(target, sizeof(target), dir, base_name(src))) return "!PATH TOO LONG";
+    if (!FS::is_directory(src) && FS::is_mounted()) {
+        std::size_t size = 0;
+        if (FS::file_size(src, size) && size > COPY_BUFFER)
+            return "!FILE TOO BIG TO MOVE (4096 BYTES AT MOST)";
+    }
+    if (!copy_tree(src, target, 0)) {
+        remove_tree(target, 0);                       // do not leave half a copy
+        return "!COULD NOT MOVE (TOO BIG OR NO SPACE)";
+    }
+    if (!remove_tree(src, 0)) return "!COPIED, BUT THE ORIGINAL COULD NOT BE REMOVED";
+    return "MOVED";
+}
+
+// Moves the marked entries of folder `src_dir` into `dest`. The paths are noted
+// first, because every move changes the numbering of the rows.
+const char* move_marked(const char* src_dir, const selection::Marks& marks, std::size_t count,
+                        const char* dest) {
+    constexpr std::size_t LIMIT = clipboard::MAX_ENTRIES;
+    char paths[LIMIT][48];
+    bool is_dir[LIMIT];
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!marks.get(i)) continue;
+        if (total == LIMIT) return "!AT MOST 16 ITEMS CAN BE MOVED AT ONCE";
+        FS::DirectoryEntry entry{};
+        if (!FS::directory_entry(src_dir, i, entry) ||
+            !append_path(paths[total], sizeof(paths[total]), src_dir, entry.name)) continue;
+        is_dir[total++] = entry.is_directory;
+    }
+    if (total == 0) return "!NOTHING SELECTED";
+    const pointer::Busy busy;
+    if (total == 1) return move_entry(dest, paths[0], is_dir[0]);
+    std::size_t moved = 0;
+    const char* first_error = nullptr;
+    for (std::size_t i = 0; i < total; ++i) {
+        const char* message = move_entry(dest, paths[i], is_dir[i]);
+        if (message[0] == '!') { if (first_error == nullptr) first_error = message; }
+        else ++moved;
+    }
+    if (moved == 0) return first_error != nullptr ? first_error : "!COULD NOT MOVE";
+    return count_message(moved, moved == 1 ? " ITEM MOVED" : " ITEMS MOVED",
+                         first_error != nullptr ? " (SOME FAILED)" : "");
+}
+
 // Asks for a name for a new or renamed file or folder. `suffix` (e.g. ".TXT")
 // is added after what is typed. `keep` is a name that may be reused (rename).
 bool files_prompt_name(const char* title, const char* suffix, char* name,
@@ -2549,6 +2627,13 @@ void draw_file_manager() {
     bool dragging = false;             // the left button is held after pressing on a row
     bool drag_moved = false;
     bool pending_open = false;         // pressed the selected row: opens on release unless dragged
+    bool moving = false;               // pressed something selected: becomes a drag-and-drop move if dragged
+    bool move_started = false;         // the pointer travelled far enough: it is a move now
+    int move_x = 0, move_y = 0;        // where the press happened
+    bool move_has_target = false;
+    char move_dest[48] = {};           // the folder the drop would move into
+    std::size_t move_row = NO_MATCH;   // the row that is the target, if it is one
+    char move_status[80] = {};         // what the status line says while dragging
     std::size_t drag_anchor = 0;
     bool searching = false;            // the search box has the keyboard
     char query[24] = {};               // what was typed in it
@@ -2593,6 +2678,33 @@ void draw_file_manager() {
         // Toolbar: UP / OPEN / DEL (or BACK while previewing), right-aligned.
         const std::size_t bar_x = frame.x + frame.width - 28 - 200;
         const std::size_t bar_y = frame.y + 74;
+        // Where would a drop at (px, py) go? Sets move_has_target, move_dest, move_row.
+        auto find_drop_target = [&](int px, int py) {
+            move_has_target = false;
+            move_row = NO_MATCH;
+            if (in_rect(px, py, frame.x, frame.y, frame.width, frame.height)) {
+                if (in_rect(px, py, bar_x, bar_y, 56, 26)) {             // UP: the parent folder
+                    move_has_target = drag_drop::parent_of(current_directory, move_dest, sizeof(move_dest));
+                    return;
+                }
+                const std::size_t shown = count - first_visible < 8 ? count - first_visible : 8;
+                for (std::size_t row = 0; row < shown; ++row) {
+                    const std::size_t row_y = frame.y + 158 + row * 32;
+                    if (!in_rect(px, py, frame.x + 40, row_y - 4, frame.width - (count > 8 ? 108 : 80), 28)) continue;
+                    const std::size_t index = first_visible + row;
+                    FS::DirectoryEntry entry{};
+                    if (marks.get(index) || !FS::directory_entry(current_directory, index, entry) ||
+                        !entry.is_directory) return;                      // only another folder takes a drop
+                    if (append_path(move_dest, sizeof(move_dest), current_directory, entry.name)) {
+                        move_has_target = true;
+                        move_row = index;
+                    }
+                    return;
+                }
+                return;
+            }
+            move_has_target = desktop_drop_target(px, py, move_dest, sizeof(move_dest));   // the desktop
+        };
         if (previewing) {
             draw_button(bar_x + 144, bar_y, 56, "BACK");
         } else {
@@ -2669,7 +2781,10 @@ void draw_file_manager() {
                 fx::add(frame.x + 40, row_y - 4, frame.width - (count > 8 ? 108 : 80), 26);
                 const bool highlighted = entry_index == selected || marks.get(entry_index);
                 const bool matched = name_matches(entry.name, query);
-                if (highlighted) {
+                if (moving && move_started && entry_index == move_row) {
+                    surface::fill_pixel_rect(frame.x + 40, row_y - 4,
+                                             frame.width - (count > 8 ? 108 : 80), 26, {190, 226, 255});
+                } else if (highlighted) {
                     surface::fill_pixel_rect(frame.x + 40, row_y - 4,
                                              frame.width - (count > 8 ? 108 : 80), 26, {217, 238, 234});
                 } else if (matched) {
@@ -2692,6 +2807,73 @@ void draw_file_manager() {
         std::uint8_t scancode = 0;
         std::optional<char> character;
         while (true) {
+            if (moving) {
+                // The button is held after pressing something that was already selected.
+                (void)input::try_read_scancode();          // keeps the pointer moving
+                const int px = pointer::cursor_x, py = pointer::cursor_y;
+                if (!pointer::left_down) {
+                    moving = false;
+                    scancode = 0;
+                    if (!move_started) {
+                        // Only a click. On the selected row that opens it; on one of
+                        // several selected rows it selects just that one.
+                        if (pending_open) character = '\n';
+                        else marks.set_range(selected, selected);
+                        pending_open = false;
+                        break;
+                    }
+                    move_started = false;
+                    find_drop_target(px, py);
+                    if (move_has_target) {
+                        status_message = move_marked(current_directory, marks, count, move_dest);
+                        if (status_message[0] != '!') marks.set_range(selected, selected);
+                    } else {
+                        status_message = "!DROP ON A FOLDER, THE UP BUTTON OR THE DESKTOP";
+                    }
+                    move_row = NO_MATCH;
+                    break;
+                }
+                bool changed = false;
+                if (!move_started) {
+                    if (!drag_drop::moved_far_enough(move_x, move_y, px, py)) continue;
+                    move_started = true;
+                    pending_open = false;
+                    changed = true;
+                }
+                const bool had_target = move_has_target;
+                const std::size_t had_row = move_row;
+                char had_dest[48];
+                for (std::size_t i = 0; i < sizeof(had_dest); ++i) had_dest[i] = move_dest[i];
+                find_drop_target(px, py);
+                if (had_target != move_has_target || had_row != move_row) changed = true;
+                for (std::size_t i = 0; move_has_target && i < sizeof(had_dest); ++i) {
+                    if (had_dest[i] != move_dest[i]) { changed = true; break; }
+                    if (move_dest[i] == '\0') break;
+                }
+                if (!changed) continue;
+                {   // "MOVE 2 ITEMS TO /home/Desktop", or what to do when there is no target
+                    const char* head = "MOVE ";
+                    std::size_t o = 0;
+                    for (std::size_t i = 0; head[i] != '\0'; ++i) move_status[o++] = head[i];
+                    if (move_has_target) {
+                        char number[24];
+                        const std::size_t picked = marks.total(count);
+                        count_message(picked, picked == 1 ? " ITEM TO " : " ITEMS TO ", "", number, sizeof(number));
+                        for (std::size_t i = 0; number[i] != '\0'; ++i) move_status[o++] = number[i];
+                        for (std::size_t i = 0; move_dest[i] != '\0' && o + 1 < sizeof(move_status); ++i)
+                            move_status[o++] = move_dest[i];
+                        move_status[o] = '\0';
+                    } else {
+                        const char* hint = "DROP ON A FOLDER, THE UP BUTTON OR THE DESKTOP";
+                        o = 0;
+                        for (std::size_t i = 0; hint[i] != '\0'; ++i) move_status[o++] = hint[i];
+                        move_status[o] = '\0';
+                    }
+                    status_message = move_status;
+                }
+                scancode = 0;
+                break;
+            }
             if (dragging) {
                 // The button is held after pressing on a row: dragging over rows selects them.
                 (void)input::try_read_scancode();          // keeps the pointer moving
@@ -2855,6 +3037,20 @@ void draw_file_manager() {
                             if (marks.total(count) == 0) marks.set(selected, true);
                             marks.toggle(clicked);
                             selected = clicked;
+                        } else if ((marks.get(clicked) && marks.total(count) > 1) ||
+                                   (clicked == selected && marks.total(count) <= 1)) {
+                            // A press on something already selected: dragging it moves it
+                            // (onto a folder, the UP button or the desktop). Without a
+                            // drag, the selected row opens, or one of several is picked alone.
+                            pending_open = clicked == selected && marks.total(count) <= 1;
+                            if (marks.total(count) <= 1) marks.set_range(clicked, clicked);
+                            selected = clicked;
+                            move_x = cx;
+                            move_y = cy;
+                            move_started = false;
+                            move_has_target = false;
+                            move_row = NO_MATCH;
+                            moving = true;
                         } else {
                             // A press selects the row and starts a drag. Pressing the
                             // selected row opens it when the button comes up.
@@ -4692,6 +4888,9 @@ const char* g_desktop_notice = nullptr;
 selection::Marks g_desktop_marks;     // desktop items that are selected
 bool g_band_active = false;           // a selection rectangle is being dragged
 int g_band_x0 = 0, g_band_y0 = 0, g_band_x1 = 0, g_band_y1 = 0;
+bool g_drag_active = false;           // desktop items are being dragged to move them
+int g_drag_target = -1;               // the folder item under them, or -1
+int g_drag_x = 0, g_drag_y = 0;       // where the pointer is, for the label that follows it
 int g_pending = -1;        // desktop menu choice waiting to run
 int g_pending_hit = -1;    // desktop item it applies to
 
@@ -4716,6 +4915,21 @@ int desktop_item_at(int px, int py) {
     return -1;
 }
 
+// Where a file dropped at (px, py) outside the Files window lands.
+bool desktop_drop_target(int px, int py, char* out, std::size_t capacity) {
+    const int bottom = static_cast<int>(surface::pixel_height()) - 56;   // the bottom bar
+    if (py < static_cast<int>(menubar::BAR_HEIGHT) || py >= bottom || px < 0) return false;
+    if (!FS::is_directory(DESKTOP_DIR)) FS::create_directory(DESKTOP_DIR);
+    const int hit = desktop_item_at(px, py);
+    FS::DirectoryEntry entry{};
+    if (hit >= 0 && FS::directory_entry(DESKTOP_DIR, static_cast<std::size_t>(hit), entry) &&
+        entry.is_directory && append_path(out, capacity, DESKTOP_DIR, entry.name)) return true;
+    std::size_t n = 0;
+    for (; DESKTOP_DIR[n] != '\0' && n + 1 < capacity; ++n) out[n] = DESKTOP_DIR[n];
+    out[n] = '\0';
+    return true;
+}
+
 } // namespace
 
 // Paints the folders and files that live on the desktop.
@@ -4729,7 +4943,13 @@ void draw_desktop_items() {
         desktop_slot(i, x, y);
         fx::add(x - 8, y - 4, 84, 72);
         const std::size_t ux = static_cast<std::size_t>(x), uy = static_cast<std::size_t>(y);
-        if (g_desktop_marks.get(i)) {
+        if (g_drag_active && static_cast<int>(i) == g_drag_target) {   // the folder the drop would go into
+            surface::fill_pixel_rect(ux - 8, uy - 4, 84, 72, {60, 130, 170});
+            surface::fill_pixel_rect(ux - 8, uy - 4, 84, 2, {255, 255, 255});
+            surface::fill_pixel_rect(ux - 8, uy + 66, 84, 2, {255, 255, 255});
+            surface::fill_pixel_rect(ux - 8, uy - 4, 2, 72, {255, 255, 255});
+            surface::fill_pixel_rect(ux + 74, uy - 4, 2, 72, {255, 255, 255});
+        } else if (g_desktop_marks.get(i)) {
             surface::fill_pixel_rect(ux - 8, uy - 4, 84, 72, {36, 92, 112});
             surface::fill_pixel_rect(ux - 8, uy - 4, 84, 2, TEAL);
             surface::fill_pixel_rect(ux - 8, uy + 66, 84, 2, TEAL);
@@ -4750,6 +4970,20 @@ void draw_desktop_items() {
         for (; entry.name[n] != '\0' && n < 14; ++n) label[n] = entry.name[n];
         label[n] = '\0';
         surface::draw_text(ux, uy + 56, label, {255, 255, 255}, 1);
+    }
+    if (g_drag_active) {                       // a label that follows the pointer
+        const std::size_t picked = g_desktop_marks.total(desktop_count());
+        char label[24];
+        count_message(picked, picked == 1 ? " ITEM" : " ITEMS", "", label, sizeof(label));
+        const std::size_t lx = g_drag_x + 16 > 0 ? static_cast<std::size_t>(g_drag_x + 16) : 0;
+        const std::size_t ly = g_drag_y + 16 > 0 ? static_cast<std::size_t>(g_drag_y + 16) : 0;
+        const std::size_t lw = text_length(label) * 6 + 12;
+        surface::fill_pixel_rect(lx, ly, lw, 20, {250, 249, 239});
+        surface::fill_pixel_rect(lx, ly, lw, 1, TEAL);
+        surface::fill_pixel_rect(lx, ly + 19, lw, 1, TEAL);
+        surface::fill_pixel_rect(lx, ly, 1, 20, TEAL);
+        surface::fill_pixel_rect(lx + lw - 1, ly, 1, 20, TEAL);
+        surface::draw_text(lx + 6, ly + 6, label, INK, 1);
     }
     if (g_band_active) {                       // the rectangle being dragged
         const int lo_x = g_band_x0 < g_band_x1 ? g_band_x0 : g_band_x1;
@@ -4775,6 +5009,48 @@ bool desktop_open_at(int px, int py) {
     return true;
 }
 
+// Dragging a desktop item: it (and the other selected items, when it is one of
+// them) moves into the folder item it is dropped on. The target is highlighted
+// and a label with the count follows the pointer.
+bool desktop_drag_items(int hit, void (*redraw)(void*), void* context) {
+    if (!g_desktop_marks.get(static_cast<std::size_t>(hit)))
+        g_desktop_marks.set_range(static_cast<std::size_t>(hit), static_cast<std::size_t>(hit));
+    const std::size_t count = desktop_count();
+    g_drag_active = true;
+    g_drag_target = -1;
+    int drawn_x = -100, drawn_y = -100;
+    bool first = true;
+    while (pointer::left_down) {
+        (void)input::try_read_scancode();                  // keeps the pointer moving
+        int target = desktop_item_at(pointer::cursor_x, pointer::cursor_y);
+        FS::DirectoryEntry over{};
+        if (target >= 0 && (g_desktop_marks.get(static_cast<std::size_t>(target)) ||
+                            !FS::directory_entry(DESKTOP_DIR, static_cast<std::size_t>(target), over) ||
+                            !over.is_directory)) target = -1;   // only another folder takes a drop
+        const int mx = pointer::cursor_x - drawn_x, my = pointer::cursor_y - drawn_y;
+        if (!first && target == g_drag_target && mx > -3 && mx < 3 && my > -3 && my < 3) continue;
+        first = false;
+        g_drag_target = target;
+        drawn_x = g_drag_x = pointer::cursor_x;
+        drawn_y = g_drag_y = pointer::cursor_y;
+        redraw(context);
+    }
+    const int target = g_drag_target;
+    g_drag_active = false;
+    g_drag_target = -1;
+    FS::DirectoryEntry folder{};
+    char dest[48];
+    if (target >= 0 && FS::directory_entry(DESKTOP_DIR, static_cast<std::size_t>(target), folder) &&
+        append_path(dest, sizeof(dest), DESKTOP_DIR, folder.name)) {
+        g_desktop_notice = move_marked(DESKTOP_DIR, g_desktop_marks, count, dest);
+        g_desktop_marks.clear();
+    } else {
+        g_desktop_notice = "!DROP ON A FOLDER ON THE DESKTOP";
+    }
+    redraw(context);
+    return false;
+}
+
 // A left press on the desktop (not on a bar or an app icon). Ctrl+click toggles
 // an item; dragging draws a selection rectangle and selects the items it
 // touches; a plain click on an item opens it (Files on the desktop folder, as
@@ -4790,6 +5066,14 @@ bool desktop_press(int px, int py, void (*redraw)(void*), void* context) {
     const selection::Marks before = g_desktop_marks;        // kept when Ctrl is held
     const unsigned tiles_before = tile_selection();
     const bool keep = input::ctrl_held();
+    if (hit >= 0 && !keep) {
+        // Pressed an item: dragging it moves it; a click that does not travel opens it.
+        while (pointer::left_down) {
+            (void)input::try_read_scancode();              // keeps the pointer moving
+            if (drag_drop::moved_far_enough(px, py, pointer::cursor_x, pointer::cursor_y))
+                return desktop_drag_items(hit, redraw, context);
+        }
+    }
     bool moved = false;
     int drawn_x = px, drawn_y = py;
     while (pointer::left_down) {
