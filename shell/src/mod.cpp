@@ -271,6 +271,7 @@ void run() {
                         auto* r = static_cast<Repaint*>(context);
                         redraw(r->menu_open, r->menu);
                     }, &repaint);
+                    desktop_show_notice();                     // the result of a drag-and-drop move
                     if (open_files) launch_app("files", menu_open, menu);
                 }
                 continue;
