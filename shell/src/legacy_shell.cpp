@@ -22,6 +22,7 @@
 #include "drivers/vga.hpp"
 #include "../../../zanop-kernel/src/auth/auth_shell.hpp"
 #include "../../../zanop-kernel/src/fs/fs_shell.hpp"
+#include "../../../zanop-kernel/src/tools/tools_shell.hpp"
 #include "arch/x86_64/power.hpp"
 #include "../../login/src/login_screen.hpp"
 #include "fx.hpp"
@@ -274,6 +275,8 @@ void help_command() {
     output("  makefs --type <disk> format a disk as ext4 (erases it)");
     output("  umount               flush and unmount the root volume");
     output("  sdown                unmount and shut the computer down");
+    output("  py <script.py>       run a Python script");
+    output("  ld / make            link objects / build a Makefile");
     output("  usr <cmd>            manage accounts");
     output("  lg [--all]           sign out");
     output("  pwd                  print working directory");
@@ -321,6 +324,10 @@ void run_command(const char* line_text) {
     const fs_shell::Result fs_result = fs_shell::run(rest, output);
     if (fs_result.root_changed) copy(current_directory, "/", sizeof(current_directory));
     if (fs_result.handled) return;
+
+    // ld / make / py / java: the in-kernel developer tools, shared with the
+    // kernel's own shell (zanop-kernel/src/tools/tools_shell.cpp).
+    if (tools_shell::run(rest, out).handled) return;
 
     // umount: flush and unmount the root volume (stops the ext4 journal and
     // writes the superblock counters). sdown: unmount everything and power off.
